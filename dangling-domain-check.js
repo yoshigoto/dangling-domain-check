@@ -180,6 +180,9 @@ async function queryCandidates(candidates, name, qType, ctx) {
             gluelessResolutions++;
             addresses = await ctx.resolveNs(candidate.nsName);
             if (addresses.length === 0) {
+                // 解決の途中で中断や上限に達した場合は、アドレスがないのではなく未確認として扱う。
+                if (ctx.signal?.aborted) return { error: 'ABORTED' };
+                if (ctx.queryBudget.exhausted) return { error: 'QUERY_LIMIT_EXCEEDED' };
                 lastError = 'NO_NS_ADDRESS';
                 continue;
             }
@@ -248,6 +251,7 @@ async function walkFromRoot(queryName, qType, ctx) {
             return {
                 ...base(),
                 outcome: 'ANSWER',
+                authoritative: (response.flags & AUTHORITATIVE_ANSWER) !== 0,
                 server,
                 records: matched.map(record => qType === 'NS' ? normalizeDnsName(record.data) : record.data)
             };
@@ -308,6 +312,8 @@ async function collectReferences(target, ctx) {
         let apexWalk = nsWalk;
         if (nsWalk.name !== zone.apex) apexWalk = await walkFromRoot(zone.apex, 'NS', ctx);
         zone.childStatus = apexWalk.outcome === 'ERROR' ? (apexWalk.error || 'ERROR') : apexWalk.outcome;
+        // 委任先が権威を持たずに (キャッシュなどから) NS を返す場合も、ゾーンを提供していない lame delegation。
+        if (apexWalk.outcome === 'ANSWER' && !apexWalk.authoritative) zone.childStatus = 'NOT_AUTHORITATIVE';
         if (apexWalk.outcome === 'ANSWER') {
             zone.childNs = apexWalk.records;
             apexWalk.records.forEach(nsName => references.push({

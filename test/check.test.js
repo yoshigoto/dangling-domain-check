@@ -309,6 +309,59 @@ test('委任されたゾーンの権威サーバーが応答しない場合は�
     assert.ok(result.domains.every(domain => domain.severity === 'ok'));
 });
 
+function subZoneWorld({ glue }) {
+    return buildWorld({
+        comDelegations: { 'example.com': [{ ns: 'ns.example.com', ip: '198.51.100.10' }] },
+        extraZones: [
+            {
+                name: 'example.com', ip: '198.51.100.10',
+                delegations: { 'sub.example.com': [glue ? { ns: 'ns.sub.example.com', ip: '203.0.113.9' } : { ns: 'ns.other-host.net' }] },
+                records: [
+                    { type: 'NS', name: 'example.com', data: 'ns.example.com' },
+                    { type: 'A', name: 'ns.example.com', data: '198.51.100.10' }
+                ]
+            },
+            {
+                name: 'sub.example.com', ip: '203.0.113.9',
+                records: [
+                    { type: 'NS', name: 'sub.example.com', data: 'ns.sub.example.com' },
+                    { type: 'A', name: 'ns.sub.example.com', data: '203.0.113.9' }
+                ]
+            }
+        ]
+    });
+}
+
+test('委任先が権威を持たずに NS を返す場合は、ゾーンを提供していないものとして warning とする', async () => {
+    const { dependencies } = subZoneWorld({ glue: true });
+    const query = dependencies.queryDirectlyUDP;
+    dependencies.queryDirectlyUDP = async (...args) => {
+        const response = await query(...args);
+        return args[1] === '203.0.113.9' ? { ...response, flags: 0 } : response;
+    };
+    const result = await checkDomain('sub.example.com', { ...dependencies, now: () => NOW });
+
+    assert.equal(result.zone.childStatus, 'NOT_AUTHORITATIVE');
+    assert.equal(result.zone.reason, 'ZONE_LAME');
+    assert.equal(result.severity, 'warning');
+});
+
+test('ネームサーバー名の解決中に中断された場合は、ゾーンを lame とは判定しない', async () => {
+    const { dependencies } = subZoneWorld({ glue: false });
+    const controller = new AbortController();
+    dependencies.resolveServerIPs = async () => {
+        controller.abort();
+        return [];
+    };
+    const result = await checkDomain('sub.example.com', { ...dependencies, signal: controller.signal, now: () => NOW });
+
+    assert.equal(result.zone.childStatus, 'ABORTED');
+    assert.equal(result.zone.severity, undefined);
+    assert.equal(result.aborted, true);
+    assert.equal(result.incomplete, true);
+    assert.ok(!result.domains.some(domain => domain.reasons.includes('LAME')));
+});
+
 test('ゾーンの確認が中断された場合は、lame とは判定しない', () => {
     assert.deepEqual(evaluateZone({ apex: 'example.com', childStatus: 'ABORTED' }), {});
     assert.deepEqual(evaluateZone({ apex: 'example.com', childStatus: 'QUERY_LIMIT_EXCEEDED' }), {});
