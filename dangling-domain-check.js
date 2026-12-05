@@ -1,9 +1,14 @@
 import express from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
+import { isIP } from 'node:net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { getDomain } from 'tldts';
+import ipaddr from 'ipaddr.js';
 import {
     isPublicDnsServerAddress,
     normalizeDnsName,
@@ -29,6 +34,22 @@ const MAX_SUBDOMAINS = 100;
 const MAX_QUERIES_WITH_SUBDOMAINS = 2500;
 const MAX_REGISTRABLE_DOMAINS_WITH_SUBDOMAINS = 50;
 const MAX_REQUESTED_SUBDOMAINS = 100;
+const MAX_HTTP_CHECK_NAMES = 10;
+const HTTP_CHECK_CONCURRENCY = 2;
+const HTTP_LOOKUP_TIMEOUT_MS = 4000;
+const HTTP_REQUEST_TIMEOUT_MS = 4000;
+// ipaddr.js 1.9.1 は一部の非グローバル到達可能な特殊用途範囲を unicast とするため、明示的に除外する。
+const NON_GLOBAL_HTTP_ADDRESS_RANGES = [
+    '198.18.0.0/15',
+    '64:ff9b:1::/48',
+    '100::/64',
+    '100:0:0:1::/64',
+    '2001:2::/48',
+    '2001:10::/28',
+    '3fff::/20',
+    '5f00::/16',
+    'fec0::/10'
+].map(range => ipaddr.parseCIDR(range));
 const MAX_REFERRAL_DEPTH = 16;
 // 1 段の委任で問い合わせるサーバーアドレス数と、glue のない NS 名を解決する数の上限。
 const MAX_SERVER_ATTEMPTS_PER_STEP = 6;
@@ -106,6 +127,177 @@ function normalizeUserDomain(value) {
         return '';
     }
     return normalized;
+}
+
+function normalizeHttpCheckAllowedDomains(value) {
+    const entries = Array.isArray(value)
+        ? value
+        : (typeof value === 'string' ? value.split(',') : []);
+    const domains = [];
+    for (const item of entries) {
+        if (typeof item !== 'string') throw new Error('HTTP_CHECK_ALLOWED_DOMAINS contains an invalid domain');
+        const entry = item.trim();
+        if (!entry) continue;
+        if (entry.includes('/') || entry.includes(':')) {
+            throw new Error('HTTP_CHECK_ALLOWED_DOMAINS contains an invalid domain');
+        }
+        const domain = normalizeUserDomain(entry);
+        if (!domain || isIP(domain) || getDomain(domain, { allowPrivateDomains: true }) !== domain) {
+            throw new Error('HTTP_CHECK_ALLOWED_DOMAINS must contain registrable domain names');
+        }
+        domains.push(domain);
+    }
+    return [...new Set(domains)];
+}
+
+function isHttpCheckAllowed(domain, allowedDomains) {
+    return allowedDomains.some(allowed => isSubdomainOrEqual(domain, allowed));
+}
+
+function isPublicHttpAddress(address) {
+    try {
+        const parsedAddress = ipaddr.process(address);
+        return parsedAddress.range() === 'unicast'
+            && !NON_GLOBAL_HTTP_ADDRESS_RANGES.some(([network, prefix]) =>
+                parsedAddress.kind() === network.kind() && parsedAddress.match(network, prefix)
+            );
+    } catch {
+        return false;
+    }
+}
+
+function lookupHttpAddresses(hostname, timeoutMs = HTTP_LOOKUP_TIMEOUT_MS) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            const error = new Error('HTTP address lookup timed out');
+            error.code = 'ETIMEDOUT';
+            reject(error);
+        }, timeoutMs);
+    });
+    return Promise.race([
+        dnsLookup(hostname, { all: true, verbatim: true }),
+        timeout
+    ]).finally(() => clearTimeout(timer));
+}
+
+function httpError(error, signal) {
+    if (signal?.aborted || error?.name === 'AbortError') return 'ABORTED';
+    if (error?.code === 'ETIMEDOUT') return 'TIMEOUT';
+    return 'CONNECTION_ERROR';
+}
+
+function requestHttpStatus(hostname, scheme, address, signal, dependencies = {}) {
+    const client = scheme === 'https' ? https : http;
+    const port = dependencies.httpPorts?.[scheme] || (scheme === 'https' ? 443 : 80);
+    const timeoutMs = dependencies.httpRequestTimeoutMs ?? HTTP_REQUEST_TIMEOUT_MS;
+    const pinnedLookup = (_requestedHostname, options, callback) => {
+        const result = { address: address.address, family: address.family || isIP(address.address) };
+        if (options?.all) callback(null, [result]);
+        else callback(null, result.address, result.family);
+    };
+
+    return new Promise(resolve => {
+        let timer;
+        let settled = false;
+        const finish = result => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(result);
+        };
+        let request;
+        try {
+            request = client.request({
+                hostname,
+                port,
+                path: '/',
+                method: 'HEAD',
+                agent: false,
+                signal,
+                lookup: pinnedLookup
+            }, response => {
+                const statusCode = response.statusCode;
+                response.destroy();
+                finish({ status: 'RESPONSE', statusCode });
+            });
+        } catch (error) {
+            finish({ status: 'ERROR', error: httpError(error, signal) });
+            return;
+        }
+        request.once('error', error => finish({ status: 'ERROR', error: httpError(error, signal) }));
+        request.once('upgrade', (response, socket) => {
+            const statusCode = response.statusCode;
+            socket.destroy();
+            finish({ status: 'RESPONSE', statusCode });
+        });
+        timer = setTimeout(() => {
+            const error = new Error('HTTP request timed out');
+            error.code = 'ETIMEDOUT';
+            request.destroy(error);
+        }, timeoutMs);
+        request.end();
+    });
+}
+
+async function requestHttpStatusWithFallback(hostname, scheme, addresses, signal, dependencies) {
+    const requestStatus = dependencies.requestHttpStatus || requestHttpStatus;
+    const timeoutMs = dependencies.httpRequestTimeoutMs ?? HTTP_REQUEST_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
+    let lastResult;
+    let timedOut = false;
+
+    for (let index = 0; index < addresses.length; index++) {
+        if (signal?.aborted) return { status: 'ERROR', error: 'ABORTED' };
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) return { status: 'ERROR', error: 'TIMEOUT' };
+
+        const addressTimeoutMs = Math.max(1, Math.floor(remainingMs / (addresses.length - index)));
+        lastResult = await requestStatus(hostname, scheme, addresses[index], signal, {
+            ...dependencies,
+            httpRequestTimeoutMs: addressTimeoutMs
+        });
+        if (lastResult?.status === 'RESPONSE' || lastResult?.error === 'ABORTED') return lastResult;
+        if (lastResult?.error === 'TIMEOUT') timedOut = true;
+        if (Date.now() >= deadline) return { status: 'ERROR', error: 'TIMEOUT' };
+    }
+
+    if (timedOut) return { status: 'ERROR', error: 'TIMEOUT' };
+    return lastResult || { status: 'ERROR', error: 'CONNECTION_ERROR' };
+}
+
+async function probeHttpHostname(hostname, dependencies, signal) {
+    if (signal?.aborted) {
+        const status = { status: 'ERROR', error: 'ABORTED' };
+        return { name: hostname, http: status, https: status };
+    }
+    let addresses;
+    try {
+        addresses = await (dependencies.lookupHttpAddresses || lookupHttpAddresses)(
+            hostname,
+            dependencies.httpLookupTimeoutMs ?? HTTP_LOOKUP_TIMEOUT_MS
+        );
+    } catch (error) {
+        const status = { status: 'ERROR', error: error?.code === 'ETIMEDOUT' ? 'TIMEOUT' : 'DNS_LOOKUP_FAILED' };
+        return { name: hostname, http: status, https: status };
+    }
+    const isAllowedAddress = dependencies.isPublicHttpAddress || isPublicHttpAddress;
+    if (!Array.isArray(addresses) || addresses.length === 0 || addresses.length > 16) {
+        const status = { status: 'ERROR', error: 'DNS_LOOKUP_FAILED' };
+        return { name: hostname, http: status, https: status };
+    }
+    if (addresses.some(result => !result?.address || !isAllowedAddress(result.address))) {
+        const status = { status: 'BLOCKED', error: 'NON_PUBLIC_ADDRESS' };
+        return { name: hostname, http: status, https: status };
+    }
+    if (signal?.aborted) {
+        const status = { status: 'ERROR', error: 'ABORTED' };
+        return { name: hostname, http: status, https: status };
+    }
+    const [httpStatus, httpsStatus] = await Promise.all(['http', 'https'].map(scheme =>
+        requestHttpStatusWithFallback(hostname, scheme, addresses, signal, dependencies)
+    ));
+    return { name: hostname, http: httpStatus, https: httpsStatus };
 }
 
 // 登録単位のドメイン (Public Suffix List の ICANN セクションに基づく)。
@@ -708,6 +900,30 @@ async function runWithConcurrency(items, limit, worker) {
     return results;
 }
 
+async function checkHttpOwners(target, references, dependencies, signal) {
+    const candidates = [...new Set(references
+        .filter(reference => reference.type === 'CNAME' && isSubdomainOrEqual(reference.owner, target))
+        .map(reference => reference.owner))];
+    const selected = candidates.slice(0, MAX_HTTP_CHECK_NAMES);
+    const probe = dependencies.probeHttpHostname || probeHttpHostname;
+    const results = await runWithConcurrency(selected, HTTP_CHECK_CONCURRENCY, name =>
+        probe(name, dependencies, signal));
+    const failed = results
+        .filter(result => result.http.status !== 'RESPONSE' || result.https.status !== 'RESPONSE')
+        .map(({ name, http, https: httpsStatus }) => ({
+            name,
+            http: http.status === 'RESPONSE' ? null : http.error,
+            https: httpsStatus.status === 'RESPONSE' ? null : httpsStatus.error
+        }));
+    return {
+        candidates: candidates.length,
+        checked: results.length - failed.length,
+        skipped: candidates.length - selected.length,
+        failed,
+        results
+    };
+}
+
 // 入力した名前の下のサブドメイン (指定された名前と CT ログの名前) の CNAME をたどり、参照を追加する。
 async function enumerateSubdomains(target, zoneStart, ctx, references, dependencies) {
     const ct = { status: 'NOT_REQUESTED' };
@@ -756,6 +972,12 @@ async function enumerateSubdomains(target, zoneStart, ctx, references, dependenc
 
 async function checkDomain(target, dependencies = {}) {
     const signal = dependencies.signal;
+    if (dependencies.httpCheck === true) {
+        if (dependencies.httpCheckEnabled !== true) throw new Error('HTTP_CHECK_DISABLED');
+        if (!isHttpCheckAllowed(target, dependencies.httpCheckAllowedDomains || [])) {
+            throw new Error('HTTP_CHECK_NOT_ALLOWED');
+        }
+    }
     const enumerate = (dependencies.requestedSubdomains?.length > 0) || dependencies.useCt === true;
     const ctx = createCheckContext(dependencies, signal, enumerate ? MAX_QUERIES_WITH_SUBDOMAINS : MAX_QUERIES_PER_CHECK);
     const rdapEnabled = dependencies.rdapEnabled !== false;
@@ -795,6 +1017,9 @@ async function checkDomain(target, dependencies = {}) {
         Object.assign(reference, evaluateCnameReference(reference, dnsStatusByDomain.get(reference.registrableDomain), targetRegistrable));
     });
 
+    const httpChecks = dependencies.httpCheck === true
+        ? await checkHttpOwners(target, references, dependencies, signal)
+        : null;
     const severityRank = item => SEVERITY_ORDER.indexOf(item.severity || 'ok');
     domains.sort((a, b) => severityRank(b) - severityRank(a));
     const overall = [...domains, ...references, zone].reduce((worst, item) =>
@@ -809,11 +1034,13 @@ async function checkDomain(target, dependencies = {}) {
         domains,
         skippedDomains,
         subdomains,
+        httpChecks,
         severity: overall,
         rdapEnabled,
         incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0
             || subdomains?.skipped > 0 || subdomains?.failed.length > 0
-            || subdomains?.ct.status === 'ERROR' || subdomains?.ct.partial === true,
+            || subdomains?.ct.status === 'ERROR' || subdomains?.ct.partial === true
+            || httpChecks?.skipped > 0 || httpChecks?.failed.length > 0,
         queryLimitExceeded: ctx.queryBudget.exhausted === true,
         aborted: signal?.aborted === true,
         checkedAt: new Date(now).toISOString()
@@ -885,8 +1112,17 @@ async function handleCheck(req, res, dependencies) {
     if (!requestedSubdomains || (req.body.ct !== undefined && typeof req.body.ct !== 'boolean')) {
         return res.status(400).json({ success: false, error: 'INVALID_SUBDOMAINS' });
     }
+    if (req.body.http !== undefined && typeof req.body.http !== 'boolean') {
+        return res.status(400).json({ success: false, error: 'INVALID_HTTP_CHECK' });
+    }
     if (dependencies.subdomainCheckEnabled !== true && (req.body.ct === true || requestedSubdomains.length > 0)) {
         return res.status(403).json({ success: false, error: 'SUBDOMAIN_CHECK_DISABLED' });
+    }
+    if (req.body.http === true && dependencies.httpCheckEnabled !== true) {
+        return res.status(403).json({ success: false, error: 'HTTP_CHECK_DISABLED' });
+    }
+    if (req.body.http === true && !isHttpCheckAllowed(domain, dependencies.httpCheckAllowedDomains)) {
+        return res.status(403).json({ success: false, error: 'HTTP_CHECK_NOT_ALLOWED' });
     }
 
     const release = acquireCheckSlot(req, res);
@@ -904,6 +1140,7 @@ async function handleCheck(req, res, dependencies) {
             ...dependencies,
             requestedSubdomains,
             useCt: req.body.ct === true,
+            httpCheck: req.body.http === true,
             signal: abortController.signal
         });
         if (!res.destroyed) res.json(result);
@@ -918,6 +1155,12 @@ async function handleCheck(req, res, dependencies) {
 }
 
 function createApp(dependencies = {}) {
+    const httpCheckAllowedDomains = normalizeHttpCheckAllowedDomains(dependencies.httpCheckAllowedDomains || []);
+    const httpCheckEnabled = dependencies.httpCheckEnabled === true;
+    if (httpCheckEnabled && httpCheckAllowedDomains.length === 0) {
+        throw new Error('HTTP_CHECK_ENABLED requires HTTP_CHECK_ALLOWED_DOMAINS');
+    }
+    const appDependencies = { ...dependencies, httpCheckEnabled, httpCheckAllowedDomains };
     const app = express();
     app.disable('x-powered-by');
     // nginx 等のローカルリバースプロキシ経由の X-Forwarded-For のみ信頼する。
@@ -935,17 +1178,20 @@ function createApp(dependencies = {}) {
     });
     app.use(express.json({ limit: '32kb' }));
     app.get(['/', '/en', '/en/'], (req, res) => {
-        const enabled = dependencies.subdomainCheckEnabled === true;
+        const enabled = appDependencies.subdomainCheckEnabled === true;
+        const httpEnabled = appDependencies.httpCheckEnabled;
         const language = req.path.startsWith('/en') ? 'en' : 'ja';
-        let html = indexHtml.replace('<html lang="ja">', `<html lang="${language}" data-subdomain-check-enabled="${enabled}">`)
+        let html = indexHtml.replace('<html lang="ja">', `<html lang="${language}" data-subdomain-check-enabled="${enabled}" data-http-check-enabled="${httpEnabled}">`)
             .replace('id="include-subdomains-control" hidden', `id="include-subdomains-control"${enabled ? '' : ' hidden'}`)
-            .replace('id="subdomain-check-disabled-note"', `id="subdomain-check-disabled-note"${enabled ? ' hidden' : ''}`);
+            .replace('id="subdomain-check-disabled-note"', `id="subdomain-check-disabled-note"${enabled ? ' hidden' : ''}`)
+            .replace('id="include-http-check-control" hidden', `id="include-http-check-control"${httpEnabled ? '' : ' hidden'}`)
+            .replace('id="http-check-disabled-note"', `id="http-check-disabled-note"${httpEnabled ? ' hidden' : ''}`);
         if (language === 'en') {
             html = html.replace('<title>DNS参照先の失効・放置チェッカー</title>', '<title>DNS Reference Expiration and Abandonment Checker</title>');
         }
         res.type('html').send(html);
     });
-    app.post('/api/check', (req, res) => handleCheck(req, res, dependencies));
+    app.post('/api/check', (req, res) => handleCheck(req, res, appDependencies));
 
     // 不正な JSON 等でスタックトレースを含む既定のエラーページを返さない。
     app.use((error, req, res, next) => {
@@ -963,7 +1209,9 @@ function startServer() {
     const rdapEnabled = process.env.RDAP_DISABLED !== '1';
     const ctEnabled = process.env.CT_DISABLED !== '1';
     const subdomainCheckEnabled = process.env.SUBDOMAIN_CHECK_ENABLED === '1';
-    const app = createApp({ rdapEnabled, ctEnabled, subdomainCheckEnabled });
+    const httpCheckEnabled = process.env.HTTP_CHECK_ENABLED === '1';
+    const httpCheckAllowedDomains = process.env.HTTP_CHECK_ALLOWED_DOMAINS || '';
+    const app = createApp({ rdapEnabled, ctEnabled, subdomainCheckEnabled, httpCheckEnabled, httpCheckAllowedDomains });
     const server = app.listen(port, host, () => console.log(`Server running on http://${host}:${port}`));
     server.timeout = 120000;
     return server;
@@ -981,6 +1229,8 @@ export {
     lookupCt,
     lookupRdap,
     parseCtNames,
+    probeHttpHostname,
+    requestHttpStatus,
     searchCertSpotter,
     normalizeUserDomain,
     parseRdapDomain,

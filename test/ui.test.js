@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import test from 'node:test';
+
+const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+const rendererSource = html.match(/^function renderHttpChecks\(info\) \{([\s\S]*?)^\}/m)?.[1];
+assert.ok(rendererSource);
+
+const renderHttpChecks = new Function('info', 't', 'isEnglish', 'el', `
+    function renderHttpChecks(info) {${rendererSource}
+    }
+    return renderHttpChecks(info);
+`);
+
+function el(tag, attributes = {}, ...children) {
+    return {
+        tag,
+        attributes,
+        children: children.flat().filter(child => child !== null && child !== undefined && child !== false)
+    };
+}
+
+function textContent(value) {
+    if (typeof value === 'string' || typeof value === 'number') return String(value);
+    if (Array.isArray(value)) return value.map(textContent).join(' ');
+    return value?.children ? value.children.map(textContent).join(' ') : '';
+}
+
+test('HTTP 検査結果は両言語で notes 配下の翻訳を使って描画する', () => {
+    for (const isEnglish of [false, true]) {
+        const t = {
+            notes: {
+                httpChecksTitle: isEnglish ? 'HTTP status' : 'HTTP の状態',
+                httpChecksDescription: isEnglish ? 'Status only' : '状態のみ',
+                httpChecksSummary: info => `${info.checked}/${info.candidates}`,
+                httpChecksSkipped: count => `${count} skipped`,
+                noHttpCandidates: isEnglish ? 'No candidates' : '対象なし',
+                httpStatus: {
+                    NON_PUBLIC_ADDRESS: isEnglish ? 'Blocked address' : '非公開アドレスをブロック',
+                    TIMEOUT: isEnglish ? 'Timed out' : 'タイムアウト'
+                }
+            }
+        };
+
+        const successful = renderHttpChecks({
+            candidates: 1,
+            checked: 1,
+            skipped: 0,
+            results: [{
+                name: 'www.example.com',
+                http: { status: 'RESPONSE', statusCode: 301 },
+                https: { status: 'RESPONSE', statusCode: 200 }
+            }]
+        }, t, isEnglish, el);
+        const successText = textContent(successful);
+        assert.ok(successText.includes(t.notes.httpChecksTitle));
+        assert.ok(successText.includes(t.notes.httpChecksDescription));
+        assert.ok(successText.includes('1/1'));
+        assert.ok(successText.includes('www.example.com'));
+        assert.ok(successText.includes('301'));
+        assert.ok(successText.includes('200'));
+
+        const blocked = renderHttpChecks({
+            candidates: 1,
+            checked: 0,
+            skipped: 0,
+            results: [{
+                name: 'www.example.com',
+                http: { status: 'BLOCKED', error: 'NON_PUBLIC_ADDRESS' },
+                https: { status: 'ERROR', error: 'TIMEOUT' }
+            }]
+        }, t, isEnglish, el);
+        assert.ok(textContent(blocked).includes(t.notes.httpStatus.NON_PUBLIC_ADDRESS));
+        assert.ok(textContent(blocked).includes(t.notes.httpStatus.TIMEOUT));
+
+        const empty = renderHttpChecks({ candidates: 0, checked: 0, skipped: 0, results: [] }, t, isEnglish, el);
+        assert.ok(textContent(empty).includes(t.notes.noHttpCandidates));
+    }
+});
