@@ -124,6 +124,7 @@ test('サブドメイン検査が無効なら、CT と直接指定の両方を A
         const html = await (await fetch(base)).text();
         assert.match(html, /data-subdomain-check-enabled="false"/);
         assert.match(html, /id="include-subdomains-control" hidden/);
+        assert.match(html, /label\.checkbox-label\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
     });
 });
 
