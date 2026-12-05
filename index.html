@@ -498,17 +498,17 @@ function renderHttpChecks(info) {
     if (!info) return [];
     const statusText = status => status.status === 'RESPONSE'
         ? String(status.statusCode)
-        : (t.httpStatus[status.error] || status.error || status.status);
+        : (t.notes.httpStatus[status.error] || status.error || status.status);
     const rows = info.results.map(result => el('tr', {},
         el('td', { className: 'mono' }, result.name),
         el('td', {}, statusText(result.http)),
         el('td', {}, statusText(result.https))
     ));
     return [
-        el('h3', {}, t.httpChecksTitle),
-        el('p', { className: 'notes' }, t.httpChecksDescription),
-        el('p', { className: 'muted' }, t.httpChecksSummary(info)),
-        info.skipped > 0 ? el('p', { className: 'muted' }, t.httpChecksSkipped(info.skipped)) : null,
+        el('h3', {}, t.notes.httpChecksTitle),
+        el('p', { className: 'notes' }, t.notes.httpChecksDescription),
+        el('p', { className: 'muted' }, t.notes.httpChecksSummary(info)),
+        info.skipped > 0 ? el('p', { className: 'muted' }, t.notes.httpChecksSkipped(info.skipped)) : null,
         rows.length ? el('div', { className: 'table-wrapper' }, el('table', {},
             el('thead', {}, el('tr', {}, [
                 isEnglish ? 'CNAME owner' : 'CNAME の参照元',
@@ -516,7 +516,7 @@ function renderHttpChecks(info) {
                 'HTTPS'
             ].map(label => el('th', {}, label)))),
             el('tbody', {}, rows)
-        )) : el('p', { className: 'muted' }, t.noHttpCandidates)
+        )) : el('p', { className: 'muted' }, t.notes.noHttpCandidates)
     ].filter(Boolean);
 }
 
