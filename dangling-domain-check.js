@@ -526,11 +526,12 @@ function findTakeoverService(hostname) {
 
 // CNAME の参照先の名前だけが存在しない (ドメインは存在する) 場合の、サブドメインテイクオーバーの可能性。
 // 参照先のドメイン自体が存在しない場合は、登録単位のドメインの判定で扱うため、ここでは判定しない。
-function evaluateCnameReference(reference, registrableDnsStatus) {
+// 連鎖の途中の名前は別名にすぎないため、内部かどうかは入力したドメインの登録単位と比べる。
+function evaluateCnameReference(reference, registrableDnsStatus, targetRegistrable) {
     if (reference.targetOutcome !== 'NXDOMAIN' || registrableDnsStatus === 'NXDOMAIN') return {};
     const service = findTakeoverService(reference.value);
     if (service) return { severity: 'danger', reason: 'TAKEOVER_SERVICE', service };
-    if (reference.registrableDomain && reference.registrableDomain === getRegistrableDomain(reference.owner)) {
+    if (reference.registrableDomain && reference.registrableDomain === targetRegistrable) {
         return { severity: 'caution', reason: 'DANGLING_CNAME_INTERNAL' };
     }
     return { severity: 'warning', reason: 'DANGLING_CNAME' };
@@ -584,7 +585,7 @@ async function checkDomain(target, dependencies = {}) {
 
     const dnsStatusByDomain = new Map(domains.map(domain => [domain.domain, domain.dns.status]));
     references.filter(reference => reference.type === 'CNAME').forEach(reference => {
-        Object.assign(reference, evaluateCnameReference(reference, dnsStatusByDomain.get(reference.registrableDomain)));
+        Object.assign(reference, evaluateCnameReference(reference, dnsStatusByDomain.get(reference.registrableDomain), targetRegistrable));
     });
 
     const severityRank = item => SEVERITY_ORDER.indexOf(item.severity || 'ok');
