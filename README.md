@@ -100,6 +100,16 @@ npm test
 
 テストは DNS と RDAP の応答を差し替えて実行するため、外部への通信は行いません。
 
+## バージョン管理
+
+このツールのバージョンは `package.json` の `version` で管理します。バージョン番号はセマンティックバージョニングに従い、更新時は次のコマンドで `package-lock.json` も同期します。
+
+```sh
+npm version patch --no-git-tag-version
+```
+
+変更内容に応じて `patch` の代わりに `minor` または `major` を指定します。このコマンドは Git のコミットやタグを作成しません。
+
 ## ライセンス
 
 [MIT](LICENSE)
