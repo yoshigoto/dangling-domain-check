@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { checkDomain, getRegistrableDomain } from '../dangling-domain-check.js';
+import { checkDomain, findTakeoverService, getRegistrableDomain } from '../dangling-domain-check.js';
 import { buildWorld } from './fake-dns.js';
 
 const NOW = Date.parse('2026-12-01T00:00:00Z');
@@ -110,6 +110,59 @@ test('CNAME の参照先ドメインが存在しない場合は danger とし、
     const cname = result.references.find(reference => reference.type === 'CNAME');
     assert.equal(cname.value, 'shop.gone-saas.com');
     assert.equal(cname.targetOutcome, 'NXDOMAIN');
+    // ドメイン単位で判定済みのため、参照単位の判定は付けない。
+    assert.equal(cname.severity, undefined);
+});
+
+test('findTakeoverService はサフィックスより下の名前だけに一致する', () => {
+    assert.equal(findTakeoverService('gone-app.azurewebsites.net'), 'Microsoft Azure');
+    assert.equal(findTakeoverService('GONE.ElasticBeanstalk.com.'), 'AWS Elastic Beanstalk');
+    assert.equal(findTakeoverService('azurewebsites.net'), null);
+    assert.equal(findTakeoverService('notazurewebsites.net'), null);
+});
+
+test('既知のサービスで参照先が NXDOMAIN の CNAME はテイクオーバーの危険とする', async () => {
+    const { dependencies } = healthyWorld({
+        wwwTarget: 'gone-app.azurewebsites.net',
+        netDelegations: { 'azurewebsites.net': [{ ns: 'ns.azurewebsites.net', ip: '203.0.113.90' }] },
+        extraZones: [{
+            name: 'azurewebsites.net', ip: '203.0.113.90',
+            records: [
+                { type: 'NS', name: 'azurewebsites.net', data: 'ns.azurewebsites.net' },
+                { type: 'A', name: 'live-app.azurewebsites.net', data: '192.0.2.120' }
+            ]
+        }]
+    });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    const cname = result.references.find(reference => reference.type === 'CNAME');
+
+    assert.equal(byDomain(result)['azurewebsites.net'].severity, 'ok');
+    assert.equal(cname.targetOutcome, 'NXDOMAIN');
+    assert.equal(cname.severity, 'danger');
+    assert.equal(cname.reason, 'TAKEOVER_SERVICE');
+    assert.equal(cname.service, 'Microsoft Azure');
+    assert.equal(result.severity, 'danger');
+});
+
+test('他者のドメインで参照先が NXDOMAIN の CNAME は warning とする', async () => {
+    const { dependencies } = healthyWorld({ wwwTarget: 'missing.dns-host.net' });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    const cname = result.references.find(reference => reference.type === 'CNAME');
+
+    assert.equal(cname.severity, 'warning');
+    assert.equal(cname.reason, 'DANGLING_CNAME');
+    assert.equal(cname.service, undefined);
+    assert.equal(result.severity, 'warning');
+});
+
+test('同じドメイン内で参照先が NXDOMAIN の CNAME は caution とする', async () => {
+    const { dependencies } = healthyWorld({ wwwTarget: 'old.example.com' });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    const cname = result.references.find(reference => reference.type === 'CNAME');
+
+    assert.equal(cname.severity, 'caution');
+    assert.equal(cname.reason, 'DANGLING_CNAME_INTERNAL');
+    assert.equal(result.severity, 'caution');
 });
 
 test('CNAME の連鎖をたどり、それぞれの参照先を調べる', async () => {

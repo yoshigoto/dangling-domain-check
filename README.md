@@ -1,8 +1,8 @@
 # ドメイン失効参照チェッカー (dangling-domain-check)
 
-NS や CNAME が参照している先のドメインが、失効して第三者に登録できる状態になっていないかを調べる Web アプリです。
+NS や CNAME が参照している先のドメインが、失効して第三者に登録できる状態になっていないか、CNAME が削除済みのクラウドサービスなどを参照したままになっていないかを調べる Web アプリです。
 
-委任先のネームサーバーや CNAME の参照先のドメインが失効したまま放置されていると、第三者がそのドメインを登録 (ドロップキャッチ) して、名前解決の結果を乗っ取ることができます。このツールは、そうした「宙に浮いた参照」を見つけるためのものです。
+委任先のネームサーバーや CNAME の参照先のドメインが失効したまま放置されていると、第三者がそのドメインを登録 (ドロップキャッチ) して、名前解決の結果を乗っ取ることができます。また、ドメインが有効でも、CNAME の参照先のクラウドリソースが削除されたまま放置されていると、第三者が同じ名前のリソースを作成してサブドメインを乗っ取ることができます (サブドメインテイクオーバー)。このツールは、そうした「宙に浮いた参照」を見つけるためのものです。
 
 ## 調べる内容
 
@@ -35,6 +35,20 @@ NXDOMAIN は、登録されていても停止 (hold) などで DNS から除か�
 
 危険・警告の場合は、参照の種類と理由に応じた対処 (NS や CNAME から参照を外す、参照先ドメインの更新を確認するなど) を表示します。
 
+### サブドメインテイクオーバー
+
+参照先の登録単位のドメインは存在するのに、CNAME の参照先の名前自体が NXDOMAIN となる場合は、CNAME ごとに次のように判定します (登録単位のドメインが NXDOMAIN の場合は、上のドメイン単位の判定で示します)。
+
+| 判定 | 条件 |
+| --- | --- |
+| 危険 | 参照先が、削除したリソースの名前を第三者が作り直せると知られているサービスの名前 (Microsoft Azure の `azurewebsites.net`・`cloudapp.net`・`blob.core.windows.net` など、AWS Elastic Beanstalk の `elasticbeanstalk.com`、Discourse の `trydiscourse.com`) |
+| 警告 | 参照先が、入力した名前とは別の登録単位のドメインの名前 |
+| 注意 | 参照先が、入力した名前と同じ登録単位のドメインの名前 |
+
+対象のサービスは [can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) の情報のうち、NXDOMAIN で判別できるものを参考にしています。
+
+判定は DNS だけで行い、HTTP の応答内容は確認しません。そのため、存在しない名前にもワイルドカードで応答するサービス (Amazon S3、GitHub Pages、Heroku など) のリソースの放置は検出できません。また、調べる CNAME は入力した名前と `www.` 付きの名前だけです。`shop.example.com` のような他のサブドメインは、その名前を入力して調べてください。
+
 ## 起動
 
 Node.js 18 以降が必要です。
@@ -65,7 +79,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
   -d '{"domain":"example.com"}' http://127.0.0.1:3005/api/check
 ```
 
-応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`)、集めた参照 (`references`)、登録単位のドメインごとの結果 (`domains`) が含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`RATE_LIMITED`、`BUSY` など) で返します。
+応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`)、集めた参照 (`references`。参照先が存在しない CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメインごとの結果 (`domains`) が含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`RATE_LIMITED`、`BUSY` など) で返します。
 
 ## 制限
 

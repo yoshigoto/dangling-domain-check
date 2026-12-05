@@ -48,6 +48,23 @@ const RATE_LIMIT_MAX_REQUESTS_PER_CLIENT = 6;
 
 const SEVERITY_ORDER = ['ok', 'caution', 'warning', 'danger'];
 
+// 削除したリソースの名前が NXDOMAIN になり、第三者が同じ名前で作り直せるサービス。
+// can-i-take-over-xyz (https://github.com/EdOverflow/can-i-take-over-xyz, CC BY 4.0) で
+// NXDOMAIN による判定が可能とされているものに基づく。
+const TAKEOVER_NXDOMAIN_SERVICES = [
+    {
+        service: 'Microsoft Azure',
+        suffixes: [
+            'azure-api.net', 'azurecontainer.io', 'azurecr.io', 'azuredatalakestore.net', 'azureedge.net',
+            'azurehdinsight.net', 'azurewebsites.net', 'blob.core.windows.net', 'cloudapp.azure.com', 'cloudapp.net',
+            'database.windows.net', 'redis.cache.windows.net', 'search.windows.net', 'servicebus.windows.net',
+            'visualstudio.com'
+        ]
+    },
+    { service: 'AWS Elastic Beanstalk', suffixes: ['elasticbeanstalk.com'] },
+    { service: 'Discourse', suffixes: ['trydiscourse.com'] }
+];
+
 const indexHtml = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
 const inlineScriptHashes = [...indexHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)]
     .map(([, script]) => `'sha256-${crypto.createHash('sha256').update(script, 'utf8').digest('base64')}'`);
@@ -501,6 +518,24 @@ function evaluateDomain(dns, rdap, now = Date.now()) {
     return { severity, reasons };
 }
 
+function findTakeoverService(hostname) {
+    const name = normalizeDnsName(hostname);
+    return TAKEOVER_NXDOMAIN_SERVICES.find(({ suffixes }) =>
+        suffixes.some(suffix => name !== suffix && isSubdomainOrEqual(name, suffix)))?.service || null;
+}
+
+// CNAME の参照先の名前だけが存在しない (ドメインは存在する) 場合の、サブドメインテイクオーバーの可能性。
+// 参照先のドメイン自体が存在しない場合は、登録単位のドメインの判定で扱うため、ここでは判定しない。
+function evaluateCnameReference(reference, registrableDnsStatus) {
+    if (reference.targetOutcome !== 'NXDOMAIN' || registrableDnsStatus === 'NXDOMAIN') return {};
+    const service = findTakeoverService(reference.value);
+    if (service) return { severity: 'danger', reason: 'TAKEOVER_SERVICE', service };
+    if (reference.registrableDomain && reference.registrableDomain === getRegistrableDomain(reference.owner)) {
+        return { severity: 'caution', reason: 'DANGLING_CNAME_INTERNAL' };
+    }
+    return { severity: 'warning', reason: 'DANGLING_CNAME' };
+}
+
 async function runWithConcurrency(items, limit, worker) {
     const results = new Array(items.length);
     let next = 0;
@@ -547,10 +582,15 @@ async function checkDomain(target, dependencies = {}) {
         };
     });
 
-    const severityRank = domain => SEVERITY_ORDER.indexOf(domain.severity);
+    const dnsStatusByDomain = new Map(domains.map(domain => [domain.domain, domain.dns.status]));
+    references.filter(reference => reference.type === 'CNAME').forEach(reference => {
+        Object.assign(reference, evaluateCnameReference(reference, dnsStatusByDomain.get(reference.registrableDomain)));
+    });
+
+    const severityRank = item => SEVERITY_ORDER.indexOf(item.severity || 'ok');
     domains.sort((a, b) => severityRank(b) - severityRank(a));
-    const overall = domains.reduce((worst, domain) =>
-        severityRank(domain) > SEVERITY_ORDER.indexOf(worst) ? domain.severity : worst, 'ok');
+    const overall = [...domains, ...references].reduce((worst, item) =>
+        severityRank(item) > SEVERITY_ORDER.indexOf(worst) ? item.severity : worst, 'ok');
 
     return {
         success: true,
@@ -691,7 +731,9 @@ export {
     checkDomain,
     collectReferences,
     createApp,
+    evaluateCnameReference,
     evaluateDomain,
+    findTakeoverService,
     getRegistrableDomain,
     lookupRdap,
     normalizeUserDomain,

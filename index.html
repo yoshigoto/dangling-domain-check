@@ -96,7 +96,7 @@
         th, td { border-bottom: 1px solid #e5e8eb; padding: 8px 10px; text-align: left; vertical-align: top; }
         th { background: #f8f9fa; color: #34495e; white-space: nowrap; }
         td.mono, span.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
-        td.nowrap { white-space: nowrap; }
+        td.nowrap { white-space: nowrap; word-break: normal; }
         ul.compact { margin: 0; padding-left: 1.2em; }
         .advice { margin-top: 6px; color: #7b241c; }
         .muted { color: #777; font-size: 13px; }
@@ -112,7 +112,7 @@
         <h2 id="page-title">🪝 ドメイン失効参照チェッカー</h2>
         <a id="language-switch" class="language-switch" href="/en/">English</a>
     </header>
-    <p id="lead" class="lead">NS や CNAME が参照している先のドメインが、失効して第三者に登録できる状態になっていないかを調べます。参照先のドメインを第三者が取得すると、名前解決の結果を乗っ取られるおそれがあります (ドロップキャッチ)。</p>
+    <p id="lead" class="lead">NS や CNAME が参照している先のドメインが、失効して第三者に登録できる状態になっていないか (ドロップキャッチ)、CNAME が削除済みのクラウドサービスなどを参照したままになっていないか (サブドメインテイクオーバー) を調べます。どちらも、第三者に名前解決の結果を乗っ取られるおそれがあります。</p>
 
     <form id="check-form" class="input-form-container">
         <div class="input-group">
@@ -132,6 +132,7 @@
         <li>参照先の名前から、Public Suffix List で登録単位のドメイン (例: ns1.old-example.co.jp → old-example.co.jp) を求め、ルートから委任をたどって状態を確認します。</li>
         <li>RDAP に対応しているレジストリでは、登録状態と有効期限も確認します。RDAP がない TLD (.jp など) は DNS の結果だけで判定します。</li>
         <li>NXDOMAIN でも、登録の停止 (hold) などで DNS から除かれているだけの場合があります。判定は「可能性」を示すもので、登録できるかどうかはレジストラで確認してください。</li>
+        <li>CNAME の参照先の名前が存在しない (NXDOMAIN) 場合は、サブドメインテイクオーバーの可能性として示します。削除したリソースの名前を第三者が作り直せると知られているサービス (Microsoft Azure、AWS Elastic Beanstalk、Discourse) は「危険」とします。判定は DNS だけで行うため、存在しない名前にも応答するサービス (S3、GitHub Pages など) の放置は検出できません。www 以外のサブドメインは、その名前を入力して調べてください。</li>
     </ul>
 </div>
 
@@ -151,14 +152,25 @@ const MESSAGES = {
     ja: {
         severity: { danger: '危険', warning: '警告', caution: '注意', ok: '正常' },
         summary: {
-            danger: '第三者が登録できる可能性があるドメインを参照しています。',
-            warning: '失効や設定不備のおそれがあるドメインを参照しています。',
+            danger: '第三者に乗っ取られる可能性がある参照があります。',
+            warning: '失効や設定不備のおそれがある参照があります。',
             caution: '一部のドメインの状態を確認できませんでした。',
             ok: '参照先のドメインに問題は見つかりませんでした。'
         },
         target: '調査対象',
         zoneApex: 'ゾーン',
         zoneApexUnknown: '(特定できず)',
+        danglingTitle: '参照先が存在しない CNAME (サブドメインテイクオーバー)',
+        cnameReasons: {
+            TAKEOVER_SERVICE: '参照先のサービスのリソースが削除され、名前が存在しません (NXDOMAIN)。このサービスでは、第三者が同じ名前のリソースを作成して、このサブドメインを乗っ取れることが知られています。',
+            DANGLING_CNAME: '参照先の名前が存在しません (NXDOMAIN)。参照先のサービスによっては、第三者が同じ名前を取得して、このサブドメインを乗っ取れます。',
+            DANGLING_CNAME_INTERNAL: '参照先の名前が存在しません (NXDOMAIN)。同じドメイン内の名前のため第三者に乗っ取られるおそれは低いですが、名前解決は失敗します。'
+        },
+        cnameAdvice: {
+            TAKEOVER_SERVICE: 'すぐに CNAME レコードを削除してください。サービスを使い続ける場合は、同じ名前のリソースを作成し直してください。',
+            DANGLING_CNAME: '使っていない場合は、CNAME レコードを削除してください。',
+            DANGLING_CNAME_INTERNAL: '不要な場合は、CNAME レコードを削除してください。'
+        },
         domainsTitle: '参照先のドメイン',
         referencesTitle: '参照の一覧',
         col: {
@@ -223,14 +235,25 @@ const MESSAGES = {
     en: {
         severity: { danger: 'Danger', warning: 'Warning', caution: 'Caution', ok: 'OK' },
         summary: {
-            danger: 'The name references a domain that may be available for anyone to register.',
-            warning: 'The name references a domain that may be expiring or misconfigured.',
+            danger: 'Some references may be taken over by a third party.',
+            warning: 'Some references may be expiring or misconfigured.',
             caution: 'The status of some domains could not be determined.',
             ok: 'No problems were found in the referenced domains.'
         },
         target: 'Target',
         zoneApex: 'Zone',
         zoneApexUnknown: '(not identified)',
+        danglingTitle: 'CNAME records with missing targets (subdomain takeover)',
+        cnameReasons: {
+            TAKEOVER_SERVICE: 'The resource at the referenced service has been deleted, and the name does not exist (NXDOMAIN). This service is known to let a third party create a resource with the same name and take over this subdomain.',
+            DANGLING_CNAME: 'The target name does not exist (NXDOMAIN). Depending on the service, a third party may be able to claim the same name and take over this subdomain.',
+            DANGLING_CNAME_INTERNAL: 'The target name does not exist (NXDOMAIN). It is in the same domain, so a takeover by a third party is unlikely, but name resolution fails.'
+        },
+        cnameAdvice: {
+            TAKEOVER_SERVICE: 'Delete the CNAME record immediately. If you still use the service, recreate the resource with the same name.',
+            DANGLING_CNAME: 'If you no longer use it, delete the CNAME record.',
+            DANGLING_CNAME_INTERNAL: 'If you no longer need it, delete the CNAME record.'
+        },
         domainsTitle: 'Referenced domains',
         referencesTitle: 'References',
         col: {
@@ -299,7 +322,7 @@ if (isEnglish) {
     document.title = 'Dangling Domain Checker';
     const englishLabels = {
         'page-title': '🪝 Dangling Domain Checker',
-        'lead': 'Checks whether the domains referenced by NS and CNAME records have expired and can be registered by anyone. If a third party registers a referenced domain, they may take over name resolution (drop-catching).',
+        'lead': 'Checks whether the domains referenced by NS and CNAME records have expired and can be registered by anyone (drop-catching), and whether CNAME records still point to deleted cloud resources (subdomain takeover). Both can let a third party take over name resolution.',
         'domain-label': 'Domain name to check',
         'start-btn': 'Start check',
         'initial-prompt': 'Enter a domain name and start the check.',
@@ -314,7 +337,8 @@ if (isEnglish) {
         'Collects the NS records of the zone that contains the input name (the parent-side delegation and the child-side NS) and the CNAME records of the input name and its www name.',
         'Finds the registrable domain of each referenced name using the Public Suffix List (for example, ns1.old-example.co.jp → old-example.co.jp), and checks its status by following delegations from the root.',
         'For registries with RDAP, also checks the registration status and expiration date. TLDs without RDAP (such as .jp) are judged by DNS results only.',
-        'NXDOMAIN can also mean that the domain is registered but removed from DNS, for example because it is on hold. The results show possibilities; check with a registrar whether a domain can actually be registered.'
+        'NXDOMAIN can also mean that the domain is registered but removed from DNS, for example because it is on hold. The results show possibilities; check with a registrar whether a domain can actually be registered.',
+        'If the target name of a CNAME does not exist (NXDOMAIN), it is shown as a possible subdomain takeover. Services known to let a third party recreate a deleted resource name (Microsoft Azure, AWS Elastic Beanstalk, Discourse) are rated Danger. Because the check uses DNS only, abandoned resources on services that answer for any name (such as S3 and GitHub Pages) are not detected. To check a subdomain other than www, enter that name.'
     ];
     document.getElementById('about-list').replaceChildren(...aboutItems.map(text => el('li', {}, text)));
 }
@@ -425,8 +449,32 @@ function renderDomains(result) {
     ));
 }
 
+function renderDanglingCnames(result) {
+    const flagged = result.references
+        .filter(reference => reference.type === 'CNAME' && reference.severity)
+        .sort((a, b) => ['danger', 'warning', 'caution'].indexOf(a.severity) - ['danger', 'warning', 'caution'].indexOf(b.severity));
+    if (!flagged.length) return [];
+    const rows = flagged.map(reference => el('tr', {},
+        el('td', {}, badge(reference.severity)),
+        el('td', { className: 'mono nowrap' }, reference.owner),
+        el('td', { className: 'mono nowrap' }, reference.value,
+            reference.service ? el('div', { className: 'muted' }, reference.service) : null),
+        el('td', {},
+            t.cnameReasons[reference.reason] || reference.reason,
+            el('div', { className: 'advice' }, t.cnameAdvice[reference.reason] || ''))
+    ));
+    return [
+        el('h3', {}, t.danglingTitle),
+        el('div', { className: 'table-wrapper' }, el('table', {},
+            el('thead', {}, el('tr', {}, ['severity', 'owner', 'value', 'detail'].map(key => el('th', {}, t.col[key])))),
+            el('tbody', {}, rows)
+        ))
+    ];
+}
+
 function renderReferences(result) {
     const rows = result.references.filter(reference => reference.type !== 'TARGET').map(reference => el('tr', {},
+        el('td', {}, reference.severity ? badge(reference.severity) : ''),
         el('td', {}, t.refType[reference.type] || reference.type),
         el('td', { className: 'mono' }, reference.owner),
         el('td', { className: 'mono' }, reference.value),
@@ -437,7 +485,7 @@ function renderReferences(result) {
     ));
     if (!rows.length) return el('p', { className: 'muted' }, '-');
     return el('div', { className: 'table-wrapper' }, el('table', {},
-        el('thead', {}, el('tr', {}, ['type', 'owner', 'value', 'registrable', 'targetState'].map(key => el('th', {}, t.col[key])))),
+        el('thead', {}, el('tr', {}, ['severity', 'type', 'owner', 'value', 'registrable', 'targetState'].map(key => el('th', {}, t.col[key])))),
         el('tbody', {}, rows)
     ));
 }
@@ -477,6 +525,7 @@ async function startCheck() {
         }
         resultContainer.replaceChildren(
             renderSummary(result),
+            ...renderDanglingCnames(result),
             el('h3', {}, t.domainsTitle),
             renderDomains(result),
             el('h3', {}, t.referencesTitle),
