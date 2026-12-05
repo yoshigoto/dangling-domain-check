@@ -7,8 +7,8 @@ import test from 'node:test';
 import { createApp } from '../dangling-domain-check.js';
 import { buildWorld } from './fake-dns.js';
 
-async function withServer(dependencies, callback) {
-    const server = createApp(dependencies).listen(0, '127.0.0.1');
+async function withServer(dependencies, callback, options = {}) {
+    const server = createApp({ ...dependencies, ...options }).listen(0, '127.0.0.1');
     await once(server, 'listening');
     const base = `http://127.0.0.1:${server.address().port}`;
     try {
@@ -54,6 +54,90 @@ test('不正なドメイン名と不正な JSON は 400 を返す', async () => 
     });
 });
 
+test('subdomains と ct は入力したドメイン名の下の名前と真偽値だけを受け付ける', async () => {
+    await withServer(dependencies, async base => {
+        const post = body => fetch(`${base}/api/check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        for (const extra of [
+            { subdomains: ['www.example.org'] },
+            { subdomains: ['example.com'] },
+            { subdomains: 'a.example.com' },
+            { subdomains: Array.from({ length: 101 }, (_, index) => `h${index}.example.com`) },
+            { ct: 'yes' }
+        ]) {
+            const response = await post({ domain: 'example.com', ...extra });
+            assert.equal(response.status, 400);
+            assert.equal((await response.json()).error, 'INVALID_SUBDOMAINS');
+        }
+
+        const response = await post({ domain: 'example.com', subdomains: ['A.example.com', 'a.example.com'] });
+        assert.equal(response.status, 200);
+        const result = await response.json();
+        assert.deepEqual(result.subdomains, {
+            candidates: 1,
+            checked: 0,
+            skipped: 0,
+            failed: [{ name: 'a.example.com', error: 'NO_NS_ADDRESS' }],
+            ct: { status: 'NOT_REQUESTED' }
+        });
+        assert.equal(result.incomplete, true);
+    }, { subdomainCheckEnabled: true });
+});
+
+test('最大長に近い名前を100件含む有効なリクエストを受け付ける', async () => {
+    const longName = `h${'a'.repeat(62)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(45)}.example.com`;
+    const body = JSON.stringify({ domain: 'example.com', subdomains: Array(100).fill(longName) });
+    assert.ok(Buffer.byteLength(body) > 16 * 1024);
+    await withServer(dependencies, async base => {
+        const response = await fetch(`${base}/api/check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body
+        });
+        assert.equal(response.status, 200);
+        const result = await response.json();
+        assert.deepEqual(result.subdomains, {
+            candidates: 1,
+            checked: 0,
+            skipped: 0,
+            failed: [{ name: longName, error: 'NO_NS_ADDRESS' }],
+            ct: { status: 'NOT_REQUESTED' }
+        });
+    }, { subdomainCheckEnabled: true });
+});
+
+test('サブドメイン検査が無効なら、CT と直接指定の両方を API で拒否し、画面にも状態を示す', async () => {
+    await withServer(dependencies, async base => {
+        for (const extra of [{ ct: true }, { subdomains: ['www.example.com'] }]) {
+            const response = await fetch(`${base}/api/check`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ domain: 'example.com', ...extra })
+            });
+            assert.equal(response.status, 403);
+            assert.deepEqual(await response.json(), { success: false, error: 'SUBDOMAIN_CHECK_DISABLED' });
+        }
+
+        const html = await (await fetch(base)).text();
+        assert.match(html, /data-subdomain-check-enabled="false"/);
+        assert.match(html, /id="include-subdomains-control" hidden/);
+        assert.match(html, /label\.checkbox-label\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+    });
+});
+
+test('サブドメイン検査を有効にした画面ではチェック項目を表示する', async () => {
+    await withServer(dependencies, async base => {
+        const html = await (await fetch(base)).text();
+        assert.match(html, /data-subdomain-check-enabled="true"/);
+        assert.match(html, /id="include-subdomains-control"/);
+        assert.doesNotMatch(html, /id="include-subdomains-control" hidden/);
+        assert.match(html, /id="subdomain-check-disabled-note" hidden/);
+    }, { subdomainCheckEnabled: true });
+});
+
 test('画面は日本語と英語で返し、インラインスクリプトを CSP のハッシュで許可する', async () => {
     const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
     const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
@@ -62,14 +146,14 @@ test('画面は日本語と英語で返し、インラインスクリプトを C
     await withServer(dependencies, async base => {
         const ja = await fetch(`${base}/`);
         const jaHtml = await ja.text();
-        assert.match(jaHtml, /<html lang="ja">/);
+        assert.match(jaHtml, /<html lang="ja" data-subdomain-check-enabled="false">/);
         assert.match(jaHtml, /<title>DNS参照先の失効・放置チェッカー<\/title>/);
         const csp = ja.headers.get('content-security-policy');
         assert.match(csp, new RegExp(`'sha256-${hash.replace(/[+/]/g, '\\$&')}'`));
         assert.doesNotMatch(csp, /unsafe-inline'[^;]*script|script-src[^;]*unsafe-inline/);
 
         const en = await (await fetch(`${base}/en/`)).text();
-        assert.match(en, /<html lang="en">/);
+        assert.match(en, /<html lang="en" data-subdomain-check-enabled="false">/);
         assert.match(en, /<title>DNS Reference Expiration and Abandonment Checker<\/title>/);
     });
 });

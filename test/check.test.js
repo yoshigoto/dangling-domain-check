@@ -26,14 +26,15 @@ const dnsHostZone = {
 };
 const dnsHostDelegation = { 'dns-host.net': [{ ns: 'ns.dns-host.net', ip: '203.0.113.53' }] };
 
-function healthyWorld({ exampleNs = ['ns1.dns-host.net'], wwwTarget = 'cdn.dns-host.net', comDelegations = {}, netDelegations = {}, extraZones = [] } = {}) {
+function healthyWorld({ exampleNs = ['ns1.dns-host.net'], wwwTarget = 'cdn.dns-host.net', exampleRecords = [], comDelegations = {}, netDelegations = {}, extraZones = [] } = {}) {
     return buildWorld({
         comDelegations: { 'example.com': exampleNs.map(ns => ({ ns })), ...comDelegations },
         netDelegations: { ...dnsHostDelegation, ...netDelegations },
         extraZones: [
             exampleZone([
                 ...exampleNs.map(ns => ({ type: 'NS', name: 'example.com', data: ns })),
-                { type: 'CNAME', name: 'www.example.com', data: wwwTarget }
+                { type: 'CNAME', name: 'www.example.com', data: wwwTarget },
+                ...exampleRecords
             ]),
             dnsHostZone,
             ...extraZones
@@ -423,4 +424,105 @@ test('中断された場合は確認できなかったものとして扱い、�
     assert.equal(result.domains.length, 1);
     assert.equal(result.domains[0].dns.status, 'UNKNOWN');
     assert.equal(result.severity, 'caution');
+});
+
+const subdomainRecords = [
+    { type: 'CNAME', name: 'shop.example.com', data: 'cdn.dns-host.net' },
+    { type: 'CNAME', name: 'app.example.com', data: 'gone.dns-host.net' },
+    { type: 'CNAME', name: 'blog.example.com', data: 'shop.example.com' },
+    { type: 'A', name: 'plain.example.com', data: '192.0.2.5' }
+];
+
+test('指定したサブドメインの CNAME をたどり、宙に浮いた参照を検出する', async () => {
+    const world = healthyWorld({ exampleRecords: subdomainRecords });
+    const result = await checkDomain('example.com', {
+        ...world.dependencies,
+        requestedSubdomains: ['shop.example.com', 'app.example.com', 'blog.example.com', 'plain.example.com', 'missing.example.com'],
+        now: () => NOW
+    });
+    const cnames = result.references.filter(reference => reference.type === 'CNAME');
+
+    assert.deepEqual(cnames.map(reference => [reference.owner, reference.value]), [
+        ['www.example.com', 'cdn.dns-host.net'],
+        ['shop.example.com', 'cdn.dns-host.net'],
+        ['app.example.com', 'gone.dns-host.net'],
+        ['blog.example.com', 'shop.example.com']
+    ]);
+    const app = cnames.find(reference => reference.owner === 'app.example.com');
+    assert.equal(app.targetOutcome, 'NXDOMAIN');
+    assert.equal(app.reason, 'DANGLING_CNAME');
+    assert.equal(result.severity, 'warning');
+    assert.deepEqual(result.subdomains, { candidates: 5, checked: 5, skipped: 0, failed: [], ct: { status: 'NOT_REQUESTED' } });
+    assert.equal(result.incomplete, false);
+    // ゾーンの権威サーバーから直接問い合わせ、ルートへは問い合わせない。
+    assert.ok(!world.queries.some(query => query.startsWith('198.41.0.4|') && /(shop|app|blog|plain|missing)\.example\.com/.test(query)));
+});
+
+test('CT ログの名前と指定した名前を重複なく統合し、入力した名前自体は除く', async () => {
+    const world = healthyWorld({ exampleRecords: subdomainRecords });
+    const lookupCt = async (domain) => {
+        assert.equal(domain, 'example.com');
+        return { status: 'OK', source: 'crt.sh', names: ['app.example.com', 'example.com', 'shop.example.com'] };
+    };
+    const result = await checkDomain('example.com', {
+        ...world.dependencies, lookupCt, useCt: true, requestedSubdomains: ['shop.example.com'], now: () => NOW
+    });
+
+    assert.deepEqual(result.subdomains, { candidates: 2, checked: 2, skipped: 0, failed: [], ct: { status: 'OK', source: 'crt.sh', count: 3 } });
+    assert.ok(result.references.some(reference => reference.owner === 'app.example.com'));
+    assert.equal(result.severity, 'warning');
+});
+
+test('サブドメインの DNS 問い合わせ失敗は失敗名を示し、不完全な結果にする', async () => {
+    const world = healthyWorld();
+    const query = world.dependencies.queryDirectlyUDP;
+    world.dependencies.queryDirectlyUDP = async (name, serverIp, cache, qType, options) => {
+        if (name === 'timeout.example.com' && qType === 'A') {
+            return { error: 'TIMEOUT', name, serverIp, qType };
+        }
+        return query(name, serverIp, cache, qType, options);
+    };
+    const result = await checkDomain('example.com', {
+        ...world.dependencies,
+        requestedSubdomains: ['timeout.example.com'],
+        now: () => NOW
+    });
+
+    assert.equal(result.subdomains.checked, 0);
+    assert.deepEqual(result.subdomains.failed, [{ name: 'timeout.example.com', error: 'TIMEOUT' }]);
+    assert.equal(result.incomplete, true);
+});
+
+test('CT ログを取得できない場合は不完全な結果とし、無効の場合は使わない', async () => {
+    const world = healthyWorld({ exampleRecords: subdomainRecords });
+    const failed = await checkDomain('example.com', {
+        ...world.dependencies, useCt: true, lookupCt: async () => ({ status: 'ERROR', detail: 'HTTP 502' }), now: () => NOW
+    });
+    assert.deepEqual(failed.subdomains.ct, { status: 'ERROR', detail: 'HTTP 502' });
+    assert.equal(failed.incomplete, true);
+    assert.equal(failed.severity, 'ok');
+
+    const partial = await checkDomain('example.com', {
+        ...world.dependencies, useCt: true, lookupCt: async () => ({ status: 'OK', source: 'certspotter', names: [], partial: true }), now: () => NOW
+    });
+    assert.equal(partial.subdomains.ct.partial, true);
+    assert.equal(partial.incomplete, true);
+
+    let called = false;
+    const disabled = await checkDomain('example.com', {
+        ...world.dependencies, useCt: true, ctEnabled: false, lookupCt: async () => { called = true; return { status: 'OK', names: [] }; }, now: () => NOW
+    });
+    assert.equal(disabled.subdomains.ct.status, 'DISABLED');
+    assert.equal(called, false);
+});
+
+test('調べるサブドメインの数には上限があり、超えた分は不完全として示す', async () => {
+    const world = healthyWorld();
+    const names = Array.from({ length: 105 }, (_, index) => `host${index}.example.com`);
+    const result = await checkDomain('example.com', { ...world.dependencies, requestedSubdomains: names, now: () => NOW });
+
+    assert.equal(result.subdomains.candidates, 105);
+    assert.equal(result.subdomains.checked, 100);
+    assert.equal(result.subdomains.skipped, 5);
+    assert.equal(result.incomplete, true);
 });

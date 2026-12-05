@@ -24,6 +24,11 @@ const CHECK_TIMEOUT_MS = 60000;
 // 1 回の検査で調べる登録単位のドメイン数の上限。
 const MAX_REGISTRABLE_DOMAINS = 20;
 const MAX_CNAME_CHAIN = 8;
+// サブドメインも調べる場合の上限。調べる名前が増えるため、DNS メッセージ数と登録単位のドメイン数の上限を広げる。
+const MAX_SUBDOMAINS = 100;
+const MAX_QUERIES_WITH_SUBDOMAINS = 2500;
+const MAX_REGISTRABLE_DOMAINS_WITH_SUBDOMAINS = 50;
+const MAX_REQUESTED_SUBDOMAINS = 100;
 const MAX_REFERRAL_DEPTH = 16;
 // 1 段の委任で問い合わせるサーバーアドレス数と、glue のない NS 名を解決する数の上限。
 const MAX_SERVER_ATTEMPTS_PER_STEP = 6;
@@ -40,6 +45,18 @@ const RDAP_MAX_BYTES = 512 * 1024;
 const RDAP_RESULT_TTL_MS = 60 * 60 * 1000;
 const RDAP_ERROR_TTL_MS = 60 * 1000;
 const RDAP_CACHE_MAX_ENTRIES = 1000;
+
+// Certificate Transparency ログの検索。入力したドメイン名を外部へ送るため、リクエストで指定された場合だけ使う。
+// crt.sh は応答が遅い・失敗することが多いため、失敗したら SSLMate の Cert Spotter API で代替する。
+const CT_CRTSH_URL = 'https://crt.sh/';
+const CT_CERTSPOTTER_URL = 'https://api.certspotter.com/v1/issuances';
+const CT_CERTSPOTTER_MAX_PAGES = 3;
+const CT_TIMEOUT_MS = 15000;
+const CT_MAX_BYTES = 8 * 1024 * 1024;
+const CT_RESULT_TTL_MS = 60 * 60 * 1000;
+const CT_ERROR_TTL_MS = 60 * 1000;
+const CT_CACHE_MAX_ENTRIES = 100;
+const CT_MAX_NAMES = 2000;
 
 const MAX_CONCURRENT_CHECKS = 4;
 const MAX_CONCURRENT_CHECKS_PER_CLIENT = 1;
@@ -112,14 +129,14 @@ function isIpLiteral(value) {
     return typeof value === 'string' && (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(value) || value.includes(':'));
 }
 
-function createCheckContext(dependencies, signal) {
+function createCheckContext(dependencies, signal, maxQueries = MAX_QUERIES_PER_CHECK) {
     const usesDefaultTransport = !dependencies.queryDirectlyUDP;
     const query = dependencies.queryDirectlyUDP || queryDirectlyUDP;
     const resolveIPs = dependencies.resolveServerIPs || resolveServerIPs;
     // 宛先制限は実ネットワークへ送信する既定トランスポートに適用する (テスト用モック等は対象外)。
     const isAllowedServerIP = dependencies.isAllowedServerIP
         || (usesDefaultTransport ? isPublicDnsServerAddress : () => true);
-    const queryBudget = dependencies.queryBudget || createQueryBudget(MAX_QUERIES_PER_CHECK);
+    const queryBudget = dependencies.queryBudget || createQueryBudget(maxQueries);
     const cache = new Map();
 
     const queryFunction = async (name, serverIp, dnsCache, qType, options = {}) => {
@@ -227,10 +244,11 @@ function buildReferralCandidates(nsRecords, additionals, delegatedZone, serverZo
 }
 
 // ルートから委任をたどり、NXDOMAIN・NODATA・委任先の無応答を区別して返す。
-async function walkFromRoot(queryName, qType, ctx) {
+// start ({ zone, candidates }) を渡すと、ルートではなくそのゾーンの権威サーバーから始める。
+async function walkFromRoot(queryName, qType, ctx, start = null) {
     const name = normalizeDnsName(queryName);
-    let zone = '.';
-    let candidates = shuffle(ctx.rootServers).map(ip => ({ ip, nsName: null }));
+    let zone = start ? start.zone : '.';
+    let candidates = start ? shuffle(start.candidates) : shuffle(ctx.rootServers).map(ip => ({ ip, nsName: null }));
     const referrals = [];
 
     for (let depth = 0; depth <= MAX_REFERRAL_DEPTH; depth++) {
@@ -267,7 +285,7 @@ async function walkFromRoot(queryName, qType, ctx) {
         }
         const nsRecords = nsAuthorities.filter(record => normalizeDnsName(record.name) === delegatedZone);
         const referral = buildReferralCandidates(nsRecords, response.additionals || [], delegatedZone, zone);
-        referrals.push({ zone: delegatedZone, parentZone: zone, nsNames: referral.nsNames });
+        referrals.push({ zone: delegatedZone, parentZone: zone, nsNames: referral.nsNames, candidates: referral.candidates });
         candidates = referral.candidates;
         zone = delegatedZone;
     }
@@ -331,27 +349,39 @@ async function collectReferences(target, ctx) {
 
     const cnameStarts = [target];
     if (zone.apex === target) cnameStarts.push(`www.${target}`);
-    for (const start of cnameStarts) {
-        let current = start;
-        let previousReference = null;
-        const visited = new Set([current]);
-        for (let i = 0; i <= MAX_CNAME_CHAIN; i++) {
-            if (ctx.signal?.aborted) break;
-            const result = await walkFromRoot(current, 'A', ctx);
-            if (previousReference) previousReference.targetOutcome = result.outcome === 'ERROR' ? (result.error || 'ERROR') : result.outcome;
-            if (result.outcome !== 'CNAME' || i === MAX_CNAME_CHAIN) break;
-            previousReference = { type: 'CNAME', owner: current, value: result.target, targetOutcome: null };
-            references.push(previousReference);
-            if (visited.has(result.target)) {
-                previousReference.targetOutcome = 'CNAME_LOOP';
-                break;
-            }
-            visited.add(result.target);
-            current = result.target;
-        }
-    }
+    for (const start of cnameStarts) await followCnameChain(start, ctx, references);
 
-    return { zone, references, targetRegistrable };
+    // 入力した名前のゾーンの権威サーバー。サブドメインを調べるとき、ルートからたどり直さずに問い合わせるために使う。
+    const zoneStart = zone.apex && apexReferral?.zone === zone.apex
+        ? { zone: zone.apex, candidates: apexReferral.candidates }
+        : null;
+    return { zone, references, targetRegistrable, zoneStart };
+}
+
+// CNAME の連鎖をたどり、それぞれの参照を references に追加する。zoneStart のゾーン内の名前は、そのゾーンの権威サーバーから問い合わせる。
+async function followCnameChain(start, ctx, references, zoneStart = null) {
+    const walk = name => walkFromRoot(name, 'A', ctx,
+        zoneStart && isSubdomainOrEqual(name, zoneStart.zone) ? zoneStart : null);
+    let current = start;
+    let previousReference = null;
+    const visited = new Set([current]);
+    for (let i = 0; i <= MAX_CNAME_CHAIN; i++) {
+        if (ctx.signal?.aborted) return { complete: false, error: 'ABORTED' };
+        const result = await walk(current);
+        if (previousReference) previousReference.targetOutcome = result.outcome === 'ERROR' ? (result.error || 'ERROR') : result.outcome;
+        if (result.outcome === 'ERROR') return { complete: false, error: result.error || 'ERROR' };
+        if (result.outcome !== 'CNAME') return { complete: true };
+        if (i === MAX_CNAME_CHAIN) return { complete: false, error: 'MAX_CNAME_CHAIN' };
+        previousReference = { type: 'CNAME', owner: current, value: result.target, targetOutcome: null };
+        references.push(previousReference);
+        if (visited.has(result.target)) {
+            previousReference.targetOutcome = 'CNAME_LOOP';
+            return { complete: true };
+        }
+        visited.add(result.target);
+        current = result.target;
+    }
+    return { complete: true };
 }
 
 async function probeRegistrableDomain(domain, ctx) {
@@ -393,19 +423,18 @@ function setRdapCache(domain, value, ttlMs) {
 
 function combineSignals(signals) {
     const controller = new AbortController();
-    const abort = () => controller.abort();
     for (const signal of signals.filter(Boolean)) {
         if (signal.aborted) {
-            controller.abort();
+            controller.abort(signal.reason);
             break;
         }
-        signal.addEventListener('abort', abort, { once: true });
+        signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
     }
     return controller.signal;
 }
 
-async function fetchJsonLimited(url, signal, fetchImpl) {
-    const timeoutSignal = AbortSignal.timeout(RDAP_TIMEOUT_MS);
+async function fetchJsonLimited(url, signal, fetchImpl, { timeoutMs = RDAP_TIMEOUT_MS, maxBytes = RDAP_MAX_BYTES } = {}) {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const response = await fetchImpl(url, {
         headers: { accept: 'application/rdap+json, application/json' },
         // RDAP の問い合わせ先は IANA bootstrap の HTTPS URL に限定し、リダイレクト先へは接続しない。
@@ -417,9 +446,9 @@ async function fetchJsonLimited(url, signal, fetchImpl) {
         return { httpStatus: response.status };
     }
     const declaredLength = Number(response.headers?.get?.('content-length'));
-    if (declaredLength > RDAP_MAX_BYTES) {
+    if (declaredLength > maxBytes) {
         await response.body?.cancel?.().catch(() => {});
-        throw new Error('RDAP response too large');
+        throw new Error('response too large');
     }
     let text = '';
     if (response.body?.getReader) {
@@ -430,16 +459,16 @@ async function fetchJsonLimited(url, signal, fetchImpl) {
             const { done, value } = await reader.read();
             if (done) break;
             size += value.byteLength;
-            if (size > RDAP_MAX_BYTES) {
+            if (size > maxBytes) {
                 await reader.cancel().catch(() => {});
-                throw new Error('RDAP response too large');
+                throw new Error('response too large');
             }
             text += decoder.decode(value, { stream: true });
         }
         text += decoder.decode();
     } else {
         text = await response.text();
-        if (text.length > RDAP_MAX_BYTES) throw new Error('RDAP response too large');
+        if (text.length > maxBytes) throw new Error('response too large');
     }
     return { httpStatus: 200, json: JSON.parse(text) };
 }
@@ -504,9 +533,110 @@ async function lookupRdap(domain, { signal, fetchImpl = globalThis.fetch } = {})
         else if (httpStatus === 200) value = { status: 'FOUND', url, ...parseRdapDomain(json) };
         else value = { status: 'ERROR', url, detail: `HTTP ${httpStatus}` };
     } catch (error) {
-        value = { status: 'ERROR', url, detail: signal?.aborted ? 'ABORTED' : (error?.name === 'TimeoutError' ? 'TIMEOUT' : 'FETCH_FAILED') };
+        value = { status: 'ERROR', url, detail: fetchErrorDetail(error, signal) };
     }
     if (!signal?.aborted) setRdapCache(domain, value, value.status === 'ERROR' ? RDAP_ERROR_TTL_MS : RDAP_RESULT_TTL_MS);
+    return value;
+}
+
+const ctResultCache = new Map();
+
+// Certificate Transparency ログの検索結果から、domain の下のホスト名を新しい証明書の順に取り出す。
+function parseCtNames(entries, domain) {
+    const latest = new Map();
+    for (const entry of Array.isArray(entries) ? entries : []) {
+        if (typeof entry?.name_value !== 'string') continue;
+        const time = Date.parse(entry.entry_timestamp) || 0;
+        for (const value of entry.name_value.split('\n')) {
+            // ワイルドカード証明書は、その下にゾーンや名前があることを示す手がかりとして基底の名前を使う。
+            const name = normalizeUserDomain(value.trim().replace(/^\*\./, ''));
+            if (!name || !name.endsWith(`.${domain}`)) continue;
+            if (!(latest.get(name) >= time)) latest.set(name, time);
+        }
+    }
+    return [...latest]
+        .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+        .slice(0, CT_MAX_NAMES)
+        .map(([name]) => name);
+}
+
+function fetchErrorDetail(error, signal) {
+    return signal?.aborted ? 'ABORTED' : (error?.name === 'TimeoutError' ? 'TIMEOUT' : 'FETCH_FAILED');
+}
+
+async function fetchCtJson(url, signal, fetchImpl) {
+    return fetchJsonLimited(url, signal, fetchImpl, { timeoutMs: CT_TIMEOUT_MS, maxBytes: CT_MAX_BYTES });
+}
+
+async function searchCrtSh(domain, signal, fetchImpl) {
+    const url = `${CT_CRTSH_URL}?q=${encodeURIComponent(`%.${domain}`)}&output=json&deduplicate=Y`;
+    const { httpStatus, json } = await fetchCtJson(url, signal, fetchImpl);
+    if (httpStatus !== 200) return { detail: `HTTP ${httpStatus}` };
+    if (!Array.isArray(json)) return { detail: 'INVALID_RESPONSE' };
+    return { entries: json };
+}
+
+// Cert Spotter は発行の古い順に最大でページ単位で返すため、ページ数の上限に達したら一部だけを取得したものとして扱う。
+async function searchCertSpotter(domain, signal, fetchImpl, timeoutMs = CT_TIMEOUT_MS) {
+    const entries = [];
+    let after = null;
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const sourceSignal = combineSignals([signal, deadline]);
+    for (let page = 0; page < CT_CERTSPOTTER_MAX_PAGES; page++) {
+        const url = `${CT_CERTSPOTTER_URL}?domain=${encodeURIComponent(domain)}&include_subdomains=true&expand=dns_names`
+            + (after === null ? '' : `&after=${encodeURIComponent(after)}`);
+        let response;
+        try {
+            response = await fetchCtJson(url, sourceSignal, fetchImpl);
+        } catch (error) {
+            if (deadline.aborted && !signal?.aborted && entries.length > 0) return { entries, partial: true };
+            throw error;
+        }
+        const { httpStatus, json } = response;
+        if (httpStatus !== 200) return { detail: `HTTP ${httpStatus}` };
+        if (!Array.isArray(json)) return { detail: 'INVALID_RESPONSE' };
+        if (json.length === 0) return { entries };
+        for (const issuance of json) {
+            if (Array.isArray(issuance?.dns_names)) {
+                entries.push({ name_value: issuance.dns_names.filter(name => typeof name === 'string').join('\n'), entry_timestamp: issuance.not_before });
+            }
+        }
+        after = json.at(-1)?.id;
+        if (typeof after !== 'string' && typeof after !== 'number') return { entries, partial: true };
+    }
+    return { entries, partial: true };
+}
+
+const CT_SOURCES = [
+    { name: 'crt.sh', search: searchCrtSh },
+    { name: 'certspotter', search: searchCertSpotter }
+];
+
+async function lookupCt(domain, { signal, fetchImpl = globalThis.fetch } = {}) {
+    const cached = ctResultCache.get(domain);
+    if (cached && cached.expiresAt > Date.now()) return cached.value;
+    if (typeof fetchImpl !== 'function') return { status: 'ERROR', detail: 'UNSUPPORTED' };
+
+    const failures = [];
+    let value = null;
+    for (const source of CT_SOURCES) {
+        if (signal?.aborted) break;
+        try {
+            const result = await source.search(domain, signal, fetchImpl);
+            if (result.entries) {
+                value = { status: 'OK', source: source.name, names: parseCtNames(result.entries, domain), ...(result.partial ? { partial: true } : {}) };
+                break;
+            }
+            failures.push(`${source.name} ${result.detail}`);
+        } catch (error) {
+            failures.push(`${source.name} ${fetchErrorDetail(error, signal)}`);
+        }
+    }
+    if (!value) value = { status: 'ERROR', detail: signal?.aborted ? 'ABORTED' : failures.join(', ') };
+    if (!signal?.aborted) {
+        if (ctResultCache.size >= CT_CACHE_MAX_ENTRIES) ctResultCache.delete(ctResultCache.keys().next().value);
+        ctResultCache.set(domain, { value, expiresAt: Date.now() + (value.status === 'OK' ? CT_RESULT_TTL_MS : CT_ERROR_TTL_MS) });
+    }
     return value;
 }
 
@@ -578,21 +708,70 @@ async function runWithConcurrency(items, limit, worker) {
     return results;
 }
 
+// 入力した名前の下のサブドメイン (指定された名前と CT ログの名前) の CNAME をたどり、参照を追加する。
+async function enumerateSubdomains(target, zoneStart, ctx, references, dependencies) {
+    const ct = { status: 'NOT_REQUESTED' };
+    let ctNames = [];
+    if (dependencies.useCt) {
+        if (dependencies.ctEnabled === false) {
+            ct.status = 'DISABLED';
+        } else {
+            const result = await (dependencies.lookupCt || lookupCt)(target, { signal: ctx.signal, fetchImpl: dependencies.fetch });
+            ct.status = result.status === 'OK' ? 'OK' : 'ERROR';
+            if (result.status === 'OK') {
+                ctNames = result.names;
+                ct.source = result.source || null;
+                ct.count = ctNames.length;
+                if (result.partial) ct.partial = true;
+            } else {
+                ct.detail = result.detail || null;
+            }
+        }
+    }
+
+    const candidates = [...new Set([...(dependencies.requestedSubdomains || []), ...ctNames])].filter(name => name !== target);
+    const selected = candidates.slice(0, MAX_SUBDOMAINS);
+    // 並行して調べても結果の順序が変わらないよう、名前ごとの参照を集めてから、候補の順に統合する。
+    const found = await runWithConcurrency(selected, PROBE_CONCURRENCY, async name => {
+        const local = [];
+        const status = await followCnameChain(name, ctx, local, zoneStart);
+        return { name, references: local, ...status };
+    });
+    const known = new Set(references.filter(reference => reference.type === 'CNAME').map(reference => `${reference.owner}|${reference.value}`));
+    for (const reference of found.flatMap(item => item.references)) {
+        const key = `${reference.owner}|${reference.value}`;
+        if (known.has(key)) continue;
+        known.add(key);
+        references.push(reference);
+    }
+    const failed = found.filter(item => !item.complete).map(({ name, error }) => ({ name, error }));
+    return {
+        candidates: candidates.length,
+        checked: found.length - failed.length,
+        skipped: candidates.length - selected.length,
+        failed,
+        ct
+    };
+}
+
 async function checkDomain(target, dependencies = {}) {
     const signal = dependencies.signal;
-    const ctx = createCheckContext(dependencies, signal);
+    const enumerate = (dependencies.requestedSubdomains?.length > 0) || dependencies.useCt === true;
+    const ctx = createCheckContext(dependencies, signal, enumerate ? MAX_QUERIES_WITH_SUBDOMAINS : MAX_QUERIES_PER_CHECK);
     const rdapEnabled = dependencies.rdapEnabled !== false;
     const lookup = dependencies.lookupRdap || lookupRdap;
     const now = dependencies.now ? dependencies.now() : Date.now();
 
-    const { zone, references, targetRegistrable } = await collectReferences(target, ctx);
+    const { zone, references, targetRegistrable, zoneStart } = await collectReferences(target, ctx);
+    const subdomains = enumerate ? await enumerateSubdomains(target, zoneStart, ctx, references, dependencies) : null;
     references.forEach(reference => {
         reference.registrableDomain = getRegistrableDomain(reference.value);
     });
 
     const registrableDomains = [...new Set(references.map(reference => reference.registrableDomain).filter(Boolean))];
-    const checkedDomains = registrableDomains.slice(0, MAX_REGISTRABLE_DOMAINS);
-    const skippedDomains = registrableDomains.slice(MAX_REGISTRABLE_DOMAINS);
+    const maxDomains = enumerate ? MAX_REGISTRABLE_DOMAINS_WITH_SUBDOMAINS : MAX_REGISTRABLE_DOMAINS;
+    const checkedDomains = registrableDomains.slice(0, maxDomains);
+    const skippedDomains = registrableDomains.slice(maxDomains);
 
     const domains = await runWithConcurrency(checkedDomains, PROBE_CONCURRENCY, async domain => {
         const dns = await probeRegistrableDomain(domain, ctx);
@@ -629,9 +808,12 @@ async function checkDomain(target, dependencies = {}) {
         references,
         domains,
         skippedDomains,
+        subdomains,
         severity: overall,
         rdapEnabled,
-        incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0,
+        incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0
+            || subdomains?.skipped > 0 || subdomains?.failed.length > 0
+            || subdomains?.ct.status === 'ERROR' || subdomains?.ct.partial === true,
         queryLimitExceeded: ctx.queryBudget.exhausted === true,
         aborted: signal?.aborted === true,
         checkedAt: new Date(now).toISOString()
@@ -683,9 +865,29 @@ function acquireCheckSlot(req, res) {
     };
 }
 
+// リクエストの subdomains は、入力したドメイン名の下のホスト名の配列。不正な値があれば null を返す。
+function parseRequestedSubdomains(value, domain) {
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || value.length > MAX_REQUESTED_SUBDOMAINS) return null;
+    const names = [];
+    for (const item of value) {
+        const name = typeof item === 'string' ? normalizeUserDomain(item) : '';
+        if (!name || !name.endsWith(`.${domain}`)) return null;
+        names.push(name);
+    }
+    return [...new Set(names)];
+}
+
 async function handleCheck(req, res, dependencies) {
     const domain = typeof req.body?.domain === 'string' ? normalizeUserDomain(req.body.domain) : '';
     if (!domain) return res.status(400).json({ success: false, error: 'INVALID_DOMAIN' });
+    const requestedSubdomains = parseRequestedSubdomains(req.body.subdomains, domain);
+    if (!requestedSubdomains || (req.body.ct !== undefined && typeof req.body.ct !== 'boolean')) {
+        return res.status(400).json({ success: false, error: 'INVALID_SUBDOMAINS' });
+    }
+    if (dependencies.subdomainCheckEnabled !== true && (req.body.ct === true || requestedSubdomains.length > 0)) {
+        return res.status(403).json({ success: false, error: 'SUBDOMAIN_CHECK_DISABLED' });
+    }
 
     const release = acquireCheckSlot(req, res);
     if (!release) return;
@@ -698,7 +900,12 @@ async function handleCheck(req, res, dependencies) {
     const timer = setTimeout(() => abortController.abort(), dependencies.checkTimeoutMs ?? CHECK_TIMEOUT_MS);
 
     try {
-        const result = await checkDomain(domain, { ...dependencies, signal: abortController.signal });
+        const result = await checkDomain(domain, {
+            ...dependencies,
+            requestedSubdomains,
+            useCt: req.body.ct === true,
+            signal: abortController.signal
+        });
         if (!res.destroyed) res.json(result);
     } catch (error) {
         console.error(`[check] ${domain}:`, error);
@@ -726,12 +933,16 @@ function createApp(dependencies = {}) {
         });
         next();
     });
-    app.use(express.json({ limit: '1kb' }));
+    app.use(express.json({ limit: '32kb' }));
     app.get(['/', '/en', '/en/'], (req, res) => {
-        const html = req.path.startsWith('/en')
-            ? indexHtml.replace('<html lang="ja">', '<html lang="en">')
-                .replace('<title>DNS参照先の失効・放置チェッカー</title>', '<title>DNS Reference Expiration and Abandonment Checker</title>')
-            : indexHtml;
+        const enabled = dependencies.subdomainCheckEnabled === true;
+        const language = req.path.startsWith('/en') ? 'en' : 'ja';
+        let html = indexHtml.replace('<html lang="ja">', `<html lang="${language}" data-subdomain-check-enabled="${enabled}">`)
+            .replace('id="include-subdomains-control" hidden', `id="include-subdomains-control"${enabled ? '' : ' hidden'}`)
+            .replace('id="subdomain-check-disabled-note"', `id="subdomain-check-disabled-note"${enabled ? ' hidden' : ''}`);
+        if (language === 'en') {
+            html = html.replace('<title>DNS参照先の失効・放置チェッカー</title>', '<title>DNS Reference Expiration and Abandonment Checker</title>');
+        }
         res.type('html').send(html);
     });
     app.post('/api/check', (req, res) => handleCheck(req, res, dependencies));
@@ -750,7 +961,9 @@ function startServer() {
     const host = process.env.HOST || '127.0.0.1';
     const port = Number(process.env.PORT) || 3004;
     const rdapEnabled = process.env.RDAP_DISABLED !== '1';
-    const app = createApp({ rdapEnabled });
+    const ctEnabled = process.env.CT_DISABLED !== '1';
+    const subdomainCheckEnabled = process.env.SUBDOMAIN_CHECK_ENABLED === '1';
+    const app = createApp({ rdapEnabled, ctEnabled, subdomainCheckEnabled });
     const server = app.listen(port, host, () => console.log(`Server running on http://${host}:${port}`));
     server.timeout = 120000;
     return server;
@@ -765,7 +978,10 @@ export {
     evaluateDomain,
     findTakeoverService,
     getRegistrableDomain,
+    lookupCt,
     lookupRdap,
+    parseCtNames,
+    searchCertSpotter,
     normalizeUserDomain,
     parseRdapDomain,
     probeRegistrableDomain,

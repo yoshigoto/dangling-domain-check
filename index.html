@@ -52,6 +52,9 @@
             font-size: 14px;
         }
         input[type="text"]:focus { border-color: #3498db; outline: none; }
+        label.checkbox-label { display: flex; align-items: flex-start; gap: 6px; margin: 10px 0 0; font-weight: normal; font-size: 13px; color: #555; line-height: 1.5; }
+        label.checkbox-label[hidden] { display: none; }
+        label.checkbox-label input { margin-top: 3px; }
         button.btn-main {
             padding: 11px 24px;
             background: #007bff;
@@ -121,6 +124,8 @@
         <div class="input-group">
             <label id="domain-label" for="domain">調査するドメイン名</label>
             <input type="text" id="domain" placeholder="example.jp" autofocus>
+            <label class="checkbox-label" id="include-subdomains-control" hidden><input type="checkbox" id="include-subdomains"><span id="include-subdomains-label">サブドメインも調べる (Certificate Transparency ログからサブドメインを集め、その CNAME レコードも調べます。入力したドメイン名が外部のログ検索サービスに送信され、時間がかかります)</span></label>
+            <p class="muted" id="subdomain-check-disabled-note">このサーバーではサブドメイン検査が無効です。</p>
         </div>
         <button id="start-btn" class="btn-main" type="submit">調査スタート</button>
     </form>
@@ -135,6 +140,7 @@
         <li>参照先のドメイン名から、Public Suffix List で登録単位のドメイン名 (例: ns1.old-example.co.jp → old-example.co.jp) を求め、ルートゾーンから委任をたどって状態を確認します。</li>
         <li>RDAP に対応しているレジストリでは、登録状態と有効期限も確認します。RDAP がない TLD (.jp など) は DNS の結果だけで判定します。</li>
         <li>NXDOMAIN でも、登録の停止 (hold) などで DNS から除かれているだけの場合があります。判定は「可能性」を示すもので、登録できるかどうかはレジストラで確認してください。</li>
+        <li>「サブドメインも調べる」を選ぶと、Certificate Transparency ログ (crt.sh、取得できない場合は Cert Spotter) に記録された、入力したドメイン名の下の名前 (最大 100 件) の CNAME レコードも調べます。証明書が発行されていない名前は見つかりません。</li>
         <li>CNAME レコードの参照先のドメイン名が存在しない (NXDOMAIN) 場合は、サブドメインテイクオーバーの可能性として示します。削除したリソースの名前を第三者が作り直せると知られているサービス (Microsoft Azure、AWS Elastic Beanstalk、Discourse) は「危険」とします。判定は DNS だけで行うため、存在しない名前にも応答するサービス (S3、GitHub Pages など) の放置は検出できません。www 以外のサブドメインは、そのドメイン名を入力して調べてください。</li>
     </ul>
 </div>
@@ -148,6 +154,12 @@
 const isEnglish = document.documentElement?.lang === 'en';
 const domainInput = document.getElementById('domain');
 const startButton = document.getElementById('start-btn');
+const subdomainsCheckbox = document.getElementById('include-subdomains');
+const subdomainsControl = document.getElementById('include-subdomains-control');
+const subdomainCheckDisabledNote = document.getElementById('subdomain-check-disabled-note');
+const subdomainCheckEnabled = document.documentElement.dataset.subdomainCheckEnabled === 'true';
+subdomainsControl.hidden = !subdomainCheckEnabled;
+subdomainCheckDisabledNote.hidden = subdomainCheckEnabled;
 const resultContainer = document.getElementById('result-container');
 const STORAGE_KEY = 'dangling-domain-check-domain';
 const appBasePath = isEnglish
@@ -229,7 +241,13 @@ const MESSAGES = {
             skipped: '調べるドメイン名の数の上限を超えたため、次のドメイン名は調べていません: ',
             childStatus: (apex, status) => `${apex} の権威サーバーから NS レコードを取得できませんでした (${status})。`,
             zoneLame: (apex, status) => `${apex} は親ゾーンから委任されていますが、委任先のネームサーバーが権威を持って応答しませんでした (${status})。DNS 事業者側でゾーンが削除されている場合、第三者が同じ名前のゾーンを作成して乗っ取れる可能性があります。不要な委任は親ゾーンから削除してください。一時的な通信障害の可能性もあります。`,
-            rdapDisabled: 'このサーバーでは RDAP の確認を無効にしています。'
+            rdapDisabled: 'このサーバーでは RDAP の確認を無効にしています。',
+            subdomains: info => `サブドメイン: ${info.candidates} 件の名前のうち ${info.checked} 件の CNAME レコードを調べました${info.ct.source ? ` (CT ログ: ${info.ct.source})` : ''}。`,
+            subdomainsFailed: failures => `DNS の状態を確認できなかった名前: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
+            subdomainsSkipped: count => `調べるサブドメインの数の上限を超えたため、${count} 件は調べていません。`,
+            ctPartial: 'CT ログの一部しか取得できなかったため、見つからないサブドメインがあります。',
+            ctError: detail => `CT ログを取得できなかったため、サブドメインを調べられませんでした (${detail || '-'})。`,
+            ctDisabled: 'このサーバーでは CT ログの利用を無効にしています。'
         },
         errors: {
             INVALID_DOMAIN: 'ドメイン名を正しく入力してください。',
@@ -237,7 +255,8 @@ const MESSAGES = {
             BUSY: 'サーバーが混み合っています。しばらく待ってから再度お試しください。',
             BAD_REQUEST: '不正なリクエストです。',
             INTERNAL_ERROR: '内部エラーが発生しました。',
-            NETWORK: 'サーバーと通信できませんでした。'
+            NETWORK: 'サーバーと通信できませんでした。',
+            SUBDOMAIN_CHECK_DISABLED: 'このサーバーではサブドメイン検査が無効です。'
         },
         checking: '調査中です。参照先が多い場合は 1 分ほどかかります…',
         noDomains: '調べる対象のドメイン名はありませんでした。'
@@ -315,7 +334,13 @@ const MESSAGES = {
             skipped: 'The domain limit was exceeded, so these domains were not checked: ',
             childStatus: (apex, status) => `Could not get NS records from the name servers of ${apex} (${status}).`,
             zoneLame: (apex, status) => `${apex} is delegated by its parent zone, but the delegated name servers did not respond authoritatively (${status}). If the zone was deleted at the DNS provider, a third party may be able to create a zone with the same name and take it over. Remove unneeded delegations from the parent zone. A temporary network failure is also possible.`,
-            rdapDisabled: 'RDAP lookups are disabled on this server.'
+            rdapDisabled: 'RDAP lookups are disabled on this server.',
+            subdomains: info => `Subdomains: checked the CNAME records of ${info.checked} of ${info.candidates} names${info.ct.source ? ` (CT log: ${info.ct.source})` : ''}.`,
+            subdomainsFailed: failures => `Could not determine DNS status for: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
+            subdomainsSkipped: count => `${count} subdomain(s) were not checked because the limit on the number of subdomains was exceeded.`,
+            ctPartial: 'Only part of the CT log could be retrieved, so some subdomains may not be found.',
+            ctError: detail => `Could not retrieve the CT log, so subdomains were not checked (${detail || '-'}).`,
+            ctDisabled: 'CT log lookups are disabled on this server.'
         },
         errors: {
             INVALID_DOMAIN: 'Enter a valid domain name.',
@@ -323,7 +348,8 @@ const MESSAGES = {
             BUSY: 'The server is busy. Please wait and try again.',
             BAD_REQUEST: 'Bad request.',
             INTERNAL_ERROR: 'An internal error occurred.',
-            NETWORK: 'Could not connect to the server.'
+            NETWORK: 'Could not connect to the server.',
+            SUBDOMAIN_CHECK_DISABLED: 'Subdomain checks are disabled on this server.'
         },
         checking: 'Checking. This can take about a minute when there are many references...',
         noDomains: 'No domains to check were found.'
@@ -337,6 +363,8 @@ if (isEnglish) {
         'page-title': '🪝 DNS Reference Expiration and Abandonment Checker',
         'lead': 'Checks whether the domain names referenced by NS and CNAME records have expired and can be registered by anyone, and whether CNAME records still point to deleted cloud resources (subdomain takeover). Both can let a third party take over name resolution.',
         'domain-label': 'Domain name to check',
+        'include-subdomains-label': 'Also check subdomains (collects subdomains from Certificate Transparency logs and checks their CNAME records too. The input domain name is sent to external log search services, and the check takes longer)',
+        'subdomain-check-disabled-note': 'Subdomain checks are disabled on this server.',
         'start-btn': 'Start check',
         'initial-prompt': 'Enter a domain name and start the check.',
         'about-title': 'How it works',
@@ -351,6 +379,7 @@ if (isEnglish) {
         'Finds the registrable domain of each referenced name using the Public Suffix List (for example, ns1.old-example.co.jp → old-example.co.jp), and checks its status by following delegations from the root zone.',
         'For registries with RDAP, also checks the registration status and expiration date. TLDs without RDAP (such as .jp) are judged by DNS results only.',
         'NXDOMAIN can also mean that the domain is registered but removed from DNS, for example because it is on hold. The results show possibilities; check with a registrar whether a domain can actually be registered.',
+        'With "Also check subdomains", the CNAME records of the names under the input domain recorded in Certificate Transparency logs (crt.sh, or Cert Spotter if crt.sh is unavailable) are checked too, up to 100 names. Names without an issued certificate are not found.',
         'If the target name of a CNAME does not exist (NXDOMAIN), it is shown as a possible subdomain takeover. Services known to let a third party recreate a deleted resource name (Microsoft Azure, AWS Elastic Beanstalk, Discourse) are rated Danger. Because the check uses DNS only, abandoned resources on services that answer for any name (such as S3 and GitHub Pages) are not detected. To check a subdomain other than www, enter that name.'
     ];
     document.getElementById('about-list').replaceChildren(...aboutItems.map(text => el('li', {}, text)));
@@ -410,6 +439,15 @@ function renderSummary(result) {
     if (result.aborted) notes.push(t.notes.aborted);
     if (result.skippedDomains?.length) notes.push(t.notes.skipped + result.skippedDomains.join(', '));
     if (result.rdapEnabled === false) notes.push(t.notes.rdapDisabled);
+    if (result.subdomains) {
+        const info = result.subdomains;
+        if (info.ct.status === 'ERROR') notes.push(t.notes.ctError(info.ct.detail));
+        else if (info.ct.status === 'DISABLED') notes.push(t.notes.ctDisabled);
+        else if (info.candidates > 0 || info.ct.status === 'OK') notes.push(t.notes.subdomains(info));
+        if (info.failed?.length) notes.push(t.notes.subdomainsFailed(info.failed));
+        if (info.ct.partial) notes.push(t.notes.ctPartial);
+        if (info.skipped > 0) notes.push(t.notes.subdomainsSkipped(info.skipped));
+    }
     if (notes.length) summary.append(el('ul', { className: 'compact notes' }, notes.map(note => el('li', {}, note))));
     return summary;
 }
@@ -534,6 +572,8 @@ async function startCheck() {
     }
     const url = new URL(window.location.href);
     url.searchParams.set('domain', domain);
+    if (subdomainsCheckbox.checked) url.searchParams.set('subdomains', '1');
+    else url.searchParams.delete('subdomains');
     window.history.replaceState(null, '', url);
 
     startButton.disabled = true;
@@ -542,7 +582,7 @@ async function startCheck() {
         const response = await fetch(apiUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ domain })
+            body: JSON.stringify({ domain, ct: subdomainCheckEnabled && subdomainsCheckbox.checked })
         });
         const result = await response.json().catch(() => ({ success: false, error: 'INTERNAL_ERROR' }));
         if (!response.ok || !result.success) {
@@ -575,6 +615,7 @@ languageSwitch.addEventListener('click', event => {
     const targetUrl = new URL(targetPath, window.location.origin);
     const domain = normalizeUserDomain(domainInput.value);
     if (domain) targetUrl.searchParams.set('domain', domain);
+    if (subdomainsCheckbox.checked) targetUrl.searchParams.set('subdomains', '1');
     window.location.href = targetUrl.href;
 });
 
@@ -585,6 +626,7 @@ document.getElementById('check-form').addEventListener('submit', event => {
 });
 
 const urlParams = new URLSearchParams(window.location.search);
+subdomainsCheckbox.checked = subdomainCheckEnabled && urlParams.get('subdomains') === '1';
 if (urlParams.has('domain')) {
     const initialDomain = normalizeUserDomain(urlParams.get('domain'));
     if (initialDomain) {
