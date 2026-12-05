@@ -38,6 +38,18 @@ const MAX_HTTP_CHECK_NAMES = 10;
 const HTTP_CHECK_CONCURRENCY = 2;
 const HTTP_LOOKUP_TIMEOUT_MS = 4000;
 const HTTP_REQUEST_TIMEOUT_MS = 4000;
+// ipaddr.js 1.9.1 は一部の非グローバル到達可能な特殊用途範囲を unicast とするため、明示的に除外する。
+const NON_GLOBAL_HTTP_ADDRESS_RANGES = [
+    '198.18.0.0/15',
+    '64:ff9b:1::/48',
+    '100::/64',
+    '100:0:0:1::/64',
+    '2001:2::/48',
+    '2001:10::/28',
+    '3fff::/20',
+    '5f00::/16',
+    'fec0::/10'
+].map(range => ipaddr.parseCIDR(range));
 const MAX_REFERRAL_DEPTH = 16;
 // 1 段の委任で問い合わせるサーバーアドレス数と、glue のない NS 名を解決する数の上限。
 const MAX_SERVER_ATTEMPTS_PER_STEP = 6;
@@ -144,7 +156,11 @@ function isHttpCheckAllowed(domain, allowedDomains) {
 
 function isPublicHttpAddress(address) {
     try {
-        return ipaddr.process(address).range() === 'unicast';
+        const parsedAddress = ipaddr.process(address);
+        return parsedAddress.range() === 'unicast'
+            && !NON_GLOBAL_HTTP_ADDRESS_RANGES.some(([network, prefix]) =>
+                parsedAddress.kind() === network.kind() && parsedAddress.match(network, prefix)
+            );
     } catch {
         return false;
     }
@@ -210,6 +226,11 @@ function requestHttpStatus(hostname, scheme, address, signal, dependencies = {})
             return;
         }
         request.once('error', error => finish({ status: 'ERROR', error: httpError(error, signal) }));
+        request.once('upgrade', (response, socket) => {
+            const statusCode = response.statusCode;
+            socket.destroy();
+            finish({ status: 'RESPONSE', statusCode });
+        });
         timer = setTimeout(() => {
             const error = new Error('HTTP request timed out');
             error.code = 'ETIMEDOUT';
@@ -217,6 +238,32 @@ function requestHttpStatus(hostname, scheme, address, signal, dependencies = {})
         }, timeoutMs);
         request.end();
     });
+}
+
+async function requestHttpStatusWithFallback(hostname, scheme, addresses, signal, dependencies) {
+    const requestStatus = dependencies.requestHttpStatus || requestHttpStatus;
+    const timeoutMs = dependencies.httpRequestTimeoutMs ?? HTTP_REQUEST_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
+    let lastResult;
+    let timedOut = false;
+
+    for (let index = 0; index < addresses.length; index++) {
+        if (signal?.aborted) return { status: 'ERROR', error: 'ABORTED' };
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) return { status: 'ERROR', error: 'TIMEOUT' };
+
+        const addressTimeoutMs = Math.max(1, Math.floor(remainingMs / (addresses.length - index)));
+        lastResult = await requestStatus(hostname, scheme, addresses[index], signal, {
+            ...dependencies,
+            httpRequestTimeoutMs: addressTimeoutMs
+        });
+        if (lastResult?.status === 'RESPONSE' || lastResult?.error === 'ABORTED') return lastResult;
+        if (lastResult?.error === 'TIMEOUT') timedOut = true;
+        if (Date.now() >= deadline) return { status: 'ERROR', error: 'TIMEOUT' };
+    }
+
+    if (timedOut) return { status: 'ERROR', error: 'TIMEOUT' };
+    return lastResult || { status: 'ERROR', error: 'CONNECTION_ERROR' };
 }
 
 async function probeHttpHostname(hostname, dependencies, signal) {
@@ -247,9 +294,8 @@ async function probeHttpHostname(hostname, dependencies, signal) {
         const status = { status: 'ERROR', error: 'ABORTED' };
         return { name: hostname, http: status, https: status };
     }
-    const requestStatus = dependencies.requestHttpStatus || requestHttpStatus;
     const [httpStatus, httpsStatus] = await Promise.all(['http', 'https'].map(scheme =>
-        requestStatus(hostname, scheme, addresses[0], signal, dependencies)
+        requestHttpStatusWithFallback(hostname, scheme, addresses, signal, dependencies)
     ));
     return { name: hostname, http: httpStatus, https: httpsStatus };
 }
