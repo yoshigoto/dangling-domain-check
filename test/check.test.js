@@ -458,6 +458,86 @@ test('指定したサブドメインの CNAME をたどり、宙に浮いた参�
     assert.ok(!world.queries.some(query => query.startsWith('198.41.0.4|') && /(shop|app|blog|plain|missing)\.example\.com/.test(query)));
 });
 
+test('HTTP 検査は許可された入力ドメイン内の CNAME 参照元だけを確認し、判定は変えない', async () => {
+    const world = healthyWorld();
+    const checkedNames = [];
+    const result = await checkDomain('example.com', {
+        ...world.dependencies,
+        httpCheck: true,
+        httpCheckEnabled: true,
+        httpCheckAllowedDomains: ['example.com'],
+        probeHttpHostname: async name => {
+            checkedNames.push(name);
+            return {
+                name,
+                http: { status: 'RESPONSE', statusCode: 301 },
+                https: { status: 'RESPONSE', statusCode: 404 }
+            };
+        },
+        now: () => NOW
+    });
+
+    assert.deepEqual(checkedNames, ['www.example.com']);
+    assert.deepEqual(result.httpChecks.results, [{
+        name: 'www.example.com',
+        http: { status: 'RESPONSE', statusCode: 301 },
+        https: { status: 'RESPONSE', statusCode: 404 }
+    }]);
+    assert.equal(result.httpChecks.checked, 1);
+    assert.equal(result.severity, 'ok');
+    assert.equal(result.incomplete, false);
+});
+
+test('HTTP 検査は一度に確認する CNAME 参照元を10件までに制限する', async () => {
+    const names = Array.from({ length: 11 }, (_, index) => `host${index}.example.com`);
+    const world = healthyWorld({
+        exampleRecords: names.map(name => ({ type: 'CNAME', name, data: 'cdn.dns-host.net' }))
+    });
+    const checkedNames = [];
+    const result = await checkDomain('example.com', {
+        ...world.dependencies,
+        requestedSubdomains: names,
+        httpCheck: true,
+        httpCheckEnabled: true,
+        httpCheckAllowedDomains: ['example.com'],
+        probeHttpHostname: async name => {
+            checkedNames.push(name);
+            return {
+                name,
+                http: { status: 'RESPONSE', statusCode: 200 },
+                https: { status: 'RESPONSE', statusCode: 200 }
+            };
+        },
+        now: () => NOW
+    });
+
+    assert.equal(checkedNames.length, 10);
+    assert.equal(result.httpChecks.candidates, 12);
+    assert.equal(result.httpChecks.skipped, 2);
+    assert.equal(result.incomplete, true);
+    assert.ok(checkedNames.every(name => name === 'www.example.com' || name.endsWith('.example.com')));
+});
+
+test('HTTP 検査の接続失敗は不完全として示すが、DNS/RDAP の重大度は変えない', async () => {
+    const world = healthyWorld();
+    const result = await checkDomain('example.com', {
+        ...world.dependencies,
+        httpCheck: true,
+        httpCheckEnabled: true,
+        httpCheckAllowedDomains: ['example.com'],
+        probeHttpHostname: async name => ({
+            name,
+            http: { status: 'RESPONSE', statusCode: 200 },
+            https: { status: 'ERROR', error: 'TIMEOUT' }
+        }),
+        now: () => NOW
+    });
+
+    assert.equal(result.severity, 'ok');
+    assert.equal(result.incomplete, true);
+    assert.deepEqual(result.httpChecks.failed, [{ name: 'www.example.com', http: null, https: 'TIMEOUT' }]);
+});
+
 test('CT ログの名前と指定した名前を重複なく統合し、入力した名前自体は除く', async () => {
     const world = healthyWorld({ exampleRecords: subdomainRecords });
     const lookupCt = async (domain) => {

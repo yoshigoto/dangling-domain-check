@@ -125,6 +125,8 @@ test('サブドメイン検査が無効なら、CT と直接指定の両方を A
         assert.match(html, /data-subdomain-check-enabled="false"/);
         assert.match(html, /id="include-subdomains-control" hidden/);
         assert.match(html, /label\.checkbox-label\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+        assert.match(html, /data-http-check-enabled="false"/);
+        assert.match(html, /id="include-http-check-control" hidden/);
     });
 });
 
@@ -135,7 +137,76 @@ test('サブドメイン検査を有効にした画面ではチェック項目�
         assert.match(html, /id="include-subdomains-control"/);
         assert.doesNotMatch(html, /id="include-subdomains-control" hidden/);
         assert.match(html, /id="subdomain-check-disabled-note" hidden/);
+        assert.match(html, /data-http-check-enabled="false"/);
+        assert.match(html, /id="include-http-check-control" hidden/);
     }, { subdomainCheckEnabled: true });
+});
+
+test('HTTP 検査は明示的に有効化され、許可ドメイン以外を拒否する', async () => {
+    await withServer(dependencies, async base => {
+        const post = body => fetch(`${base}/api/check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        const disabled = await post({ domain: 'example.com', http: true });
+        assert.equal(disabled.status, 403);
+        assert.deepEqual(await disabled.json(), { success: false, error: 'HTTP_CHECK_DISABLED' });
+
+        const invalid = await post({ domain: 'example.com', http: 'yes' });
+        assert.equal(invalid.status, 400);
+        assert.deepEqual(await invalid.json(), { success: false, error: 'INVALID_HTTP_CHECK' });
+    });
+
+    await withServer(dependencies, async base => {
+        const response = await fetch(`${base}/api/check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ domain: 'notexample.com', http: true })
+        });
+        assert.equal(response.status, 403);
+        assert.deepEqual(await response.json(), { success: false, error: 'HTTP_CHECK_NOT_ALLOWED' });
+    }, { httpCheckEnabled: true, httpCheckAllowedDomains: ['example.com'] });
+
+    await withServer(dependencies, async base => {
+        const response = await fetch(`${base}/api/check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ domain: 'example.com', http: true })
+        });
+        assert.equal(response.status, 200);
+        const result = await response.json();
+        assert.deepEqual(result.httpChecks, {
+            candidates: 0,
+            checked: 0,
+            skipped: 0,
+            failed: [],
+            results: []
+        });
+    }, { httpCheckEnabled: true, httpCheckAllowedDomains: ['example.com'] });
+});
+
+test('HTTP 検査を有効にした画面では項目を表示し、許可リストなしの設定は拒否する', async () => {
+    await withServer(dependencies, async base => {
+        const html = await (await fetch(base)).text();
+        assert.match(html, /data-http-check-enabled="true"/);
+        assert.match(html, /id="include-http-check-control"/);
+        assert.doesNotMatch(html, /id="include-http-check-control" hidden/);
+        assert.match(html, /id="http-check-disabled-note" hidden/);
+    }, { httpCheckEnabled: true, httpCheckAllowedDomains: ['example.com'] });
+
+    assert.throws(
+        () => createApp({ httpCheckEnabled: true }),
+        /HTTP_CHECK_ENABLED requires HTTP_CHECK_ALLOWED_DOMAINS/
+    );
+    assert.throws(
+        () => createApp({ httpCheckEnabled: true, httpCheckAllowedDomains: ['com'] }),
+        /HTTP_CHECK_ALLOWED_DOMAINS must contain registrable domain names/
+    );
+    assert.throws(
+        () => createApp({ httpCheckEnabled: true, httpCheckAllowedDomains: ['github.io'] }),
+        /HTTP_CHECK_ALLOWED_DOMAINS must contain registrable domain names/
+    );
 });
 
 test('画面は日本語と英語で返し、インラインスクリプトを CSP のハッシュで許可する', async () => {
@@ -146,14 +217,14 @@ test('画面は日本語と英語で返し、インラインスクリプトを C
     await withServer(dependencies, async base => {
         const ja = await fetch(`${base}/`);
         const jaHtml = await ja.text();
-        assert.match(jaHtml, /<html lang="ja" data-subdomain-check-enabled="false">/);
+        assert.match(jaHtml, /<html lang="ja" data-subdomain-check-enabled="false" data-http-check-enabled="false">/);
         assert.match(jaHtml, /<title>DNS参照先の失効・放置チェッカー<\/title>/);
         const csp = ja.headers.get('content-security-policy');
         assert.match(csp, new RegExp(`'sha256-${hash.replace(/[+/]/g, '\\$&')}'`));
         assert.doesNotMatch(csp, /unsafe-inline'[^;]*script|script-src[^;]*unsafe-inline/);
 
         const en = await (await fetch(`${base}/en/`)).text();
-        assert.match(en, /<html lang="en" data-subdomain-check-enabled="false">/);
+        assert.match(en, /<html lang="en" data-subdomain-check-enabled="false" data-http-check-enabled="false">/);
         assert.match(en, /<title>DNS Reference Expiration and Abandonment Checker<\/title>/);
     });
 });

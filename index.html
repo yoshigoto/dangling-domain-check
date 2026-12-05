@@ -126,6 +126,8 @@
             <input type="text" id="domain" placeholder="example.jp" autofocus>
             <label class="checkbox-label" id="include-subdomains-control" hidden><input type="checkbox" id="include-subdomains"><span id="include-subdomains-label">サブドメインも調べる (Certificate Transparency ログからサブドメインを集め、その CNAME レコードも調べます。入力したドメイン名が外部のログ検索サービスに送信され、時間がかかります)</span></label>
             <p class="muted" id="subdomain-check-disabled-note">このサーバーではサブドメイン検査が無効です。</p>
+            <label class="checkbox-label" id="include-http-check-control" hidden><input type="checkbox" id="include-http-check"><span id="include-http-check-label">HTTP/HTTPS の応答状態も確認する (CNAME の参照元に HEAD リクエストを送り、応答コードだけを表示します。本文やテイクオーバー可能性は判定しません。管理者が許可したドメインだけが対象です)</span></label>
+            <p class="muted" id="http-check-disabled-note">このサーバーでは HTTP/HTTPS 検査が無効です。</p>
         </div>
         <button id="start-btn" class="btn-main" type="submit">調査スタート</button>
     </form>
@@ -141,7 +143,8 @@
         <li>RDAP に対応しているレジストリでは、登録状態と有効期限も確認します。RDAP がない TLD (.jp など) は DNS の結果だけで判定します。</li>
         <li>NXDOMAIN でも、登録の停止 (hold) などで DNS から除かれているだけの場合があります。判定は「可能性」を示すもので、登録できるかどうかはレジストラで確認してください。</li>
         <li>「サブドメインも調べる」を選ぶと、Certificate Transparency ログ (crt.sh、取得できない場合は Cert Spotter) に記録された、入力したドメイン名の下の名前 (最大 100 件) の CNAME レコードも調べます。証明書が発行されていない名前は見つかりません。</li>
-        <li>CNAME レコードの参照先のドメイン名が存在しない (NXDOMAIN) 場合は、サブドメインテイクオーバーの可能性として示します。削除したリソースの名前を第三者が作り直せると知られているサービス (Microsoft Azure、AWS Elastic Beanstalk、Discourse) は「危険」とします。判定は DNS だけで行うため、存在しない名前にも応答するサービス (S3、GitHub Pages など) の放置は検出できません。www 以外のサブドメインは、そのドメイン名を入力して調べてください。</li>
+        <li>CNAME レコードの参照先のドメイン名が存在しない (NXDOMAIN) 場合は、サブドメインテイクオーバーの可能性として示します。削除したリソースの名前を第三者が作り直せると知られているサービス (Microsoft Azure、AWS Elastic Beanstalk、Discourse) は「危険」とします。HTTP/HTTPS 検査は応答コードのみを示し、テイクオーバー可能性は判定しません。</li>
+        <li>HTTP/HTTPS 検査を有効にすると、管理者が許可したドメイン内で見つかった CNAME 参照元に HEAD リクエストを送ります。本文やリダイレクト先は取得しません。www 以外のサブドメインは、そのドメイン名を入力するか、「サブドメインも調べる」を使ってください。</li>
     </ul>
 </div>
 
@@ -160,6 +163,12 @@ const subdomainCheckDisabledNote = document.getElementById('subdomain-check-disa
 const subdomainCheckEnabled = document.documentElement.dataset.subdomainCheckEnabled === 'true';
 subdomainsControl.hidden = !subdomainCheckEnabled;
 subdomainCheckDisabledNote.hidden = subdomainCheckEnabled;
+const httpCheckCheckbox = document.getElementById('include-http-check');
+const httpCheckControl = document.getElementById('include-http-check-control');
+const httpCheckDisabledNote = document.getElementById('http-check-disabled-note');
+const httpCheckEnabled = document.documentElement.dataset.httpCheckEnabled === 'true';
+httpCheckControl.hidden = !httpCheckEnabled;
+httpCheckDisabledNote.hidden = httpCheckEnabled;
 const resultContainer = document.getElementById('result-container');
 const STORAGE_KEY = 'dangling-domain-check-domain';
 const appBasePath = isEnglish
@@ -247,7 +256,19 @@ const MESSAGES = {
             subdomainsSkipped: count => `調べるサブドメインの数の上限を超えたため、${count} 件は調べていません。`,
             ctPartial: 'CT ログの一部しか取得できなかったため、見つからないサブドメインがあります。',
             ctError: detail => `CT ログを取得できなかったため、サブドメインを調べられませんでした (${detail || '-'})。`,
-            ctDisabled: 'このサーバーでは CT ログの利用を無効にしています。'
+            ctDisabled: 'このサーバーでは CT ログの利用を無効にしています。',
+            httpChecksDescription: '応答コードだけを取得します。本文は取得せず、テイクオーバー可能性も判定しません。',
+            httpChecksSummary: info => `HTTP/HTTPS: ${info.checked}/${info.candidates} 件の CNAME 参照元で両方の応答を取得しました。`,
+            httpChecksSkipped: count => `上限のため ${count} 件の CNAME 参照元は確認していません。`,
+            httpChecksTitle: 'HTTP/HTTPS の応答状態',
+            noHttpCandidates: '許可対象内に CNAME レコードはありませんでした。',
+            httpStatus: {
+                NON_PUBLIC_ADDRESS: '公開アドレス以外のためブロック',
+                DNS_LOOKUP_FAILED: '名前解決失敗',
+                TIMEOUT: 'タイムアウト',
+                ABORTED: '中断',
+                CONNECTION_ERROR: '接続失敗'
+            }
         },
         errors: {
             INVALID_DOMAIN: 'ドメイン名を正しく入力してください。',
@@ -256,7 +277,10 @@ const MESSAGES = {
             BAD_REQUEST: '不正なリクエストです。',
             INTERNAL_ERROR: '内部エラーが発生しました。',
             NETWORK: 'サーバーと通信できませんでした。',
-            SUBDOMAIN_CHECK_DISABLED: 'このサーバーではサブドメイン検査が無効です。'
+            SUBDOMAIN_CHECK_DISABLED: 'このサーバーではサブドメイン検査が無効です。',
+            INVALID_HTTP_CHECK: 'HTTP/HTTPS 検査の指定が不正です。',
+            HTTP_CHECK_DISABLED: 'このサーバーでは HTTP/HTTPS 検査が無効です。',
+            HTTP_CHECK_NOT_ALLOWED: 'このドメインはサーバーの許可対象に含まれていません。'
         },
         checking: '調査中です。参照先が多い場合は 1 分ほどかかります…',
         noDomains: '調べる対象のドメイン名はありませんでした。'
@@ -340,7 +364,19 @@ const MESSAGES = {
             subdomainsSkipped: count => `${count} subdomain(s) were not checked because the limit on the number of subdomains was exceeded.`,
             ctPartial: 'Only part of the CT log could be retrieved, so some subdomains may not be found.',
             ctError: detail => `Could not retrieve the CT log, so subdomains were not checked (${detail || '-'}).`,
-            ctDisabled: 'CT log lookups are disabled on this server.'
+            ctDisabled: 'CT log lookups are disabled on this server.',
+            httpChecksDescription: 'Only status codes are retrieved. Response bodies are not fetched, and takeover possibility is not assessed.',
+            httpChecksSummary: info => `HTTP/HTTPS: received both responses for ${info.checked} of ${info.candidates} CNAME owners.`,
+            httpChecksSkipped: count => `${count} CNAME owner(s) were not checked because the limit was exceeded.`,
+            httpChecksTitle: 'HTTP/HTTPS response status',
+            noHttpCandidates: 'No CNAME records were found in the allowed scope.',
+            httpStatus: {
+                NON_PUBLIC_ADDRESS: 'Blocked: non-public address',
+                DNS_LOOKUP_FAILED: 'DNS lookup failed',
+                TIMEOUT: 'Timed out',
+                ABORTED: 'Aborted',
+                CONNECTION_ERROR: 'Connection failed'
+            }
         },
         errors: {
             INVALID_DOMAIN: 'Enter a valid domain name.',
@@ -349,7 +385,10 @@ const MESSAGES = {
             BAD_REQUEST: 'Bad request.',
             INTERNAL_ERROR: 'An internal error occurred.',
             NETWORK: 'Could not connect to the server.',
-            SUBDOMAIN_CHECK_DISABLED: 'Subdomain checks are disabled on this server.'
+            SUBDOMAIN_CHECK_DISABLED: 'Subdomain checks are disabled on this server.',
+            INVALID_HTTP_CHECK: 'Invalid HTTP/HTTPS check option.',
+            HTTP_CHECK_DISABLED: 'HTTP/HTTPS checks are disabled on this server.',
+            HTTP_CHECK_NOT_ALLOWED: 'This domain is not in the server allowlist.'
         },
         checking: 'Checking. This can take about a minute when there are many references...',
         noDomains: 'No domains to check were found.'
@@ -365,6 +404,8 @@ if (isEnglish) {
         'domain-label': 'Domain name to check',
         'include-subdomains-label': 'Also check subdomains (collects subdomains from Certificate Transparency logs and checks their CNAME records too. The input domain name is sent to external log search services, and the check takes longer)',
         'subdomain-check-disabled-note': 'Subdomain checks are disabled on this server.',
+        'include-http-check-label': 'Also check HTTP/HTTPS response status (sends HEAD requests to CNAME owner names and displays status codes only. No response body or takeover possibility is assessed. Only administrator-allowlisted domains are checked)',
+        'http-check-disabled-note': 'HTTP/HTTPS checks are disabled on this server.',
         'start-btn': 'Start check',
         'initial-prompt': 'Enter a domain name and start the check.',
         'about-title': 'How it works',
@@ -380,7 +421,8 @@ if (isEnglish) {
         'For registries with RDAP, also checks the registration status and expiration date. TLDs without RDAP (such as .jp) are judged by DNS results only.',
         'NXDOMAIN can also mean that the domain is registered but removed from DNS, for example because it is on hold. The results show possibilities; check with a registrar whether a domain can actually be registered.',
         'With "Also check subdomains", the CNAME records of the names under the input domain recorded in Certificate Transparency logs (crt.sh, or Cert Spotter if crt.sh is unavailable) are checked too, up to 100 names. Names without an issued certificate are not found.',
-        'If the target name of a CNAME does not exist (NXDOMAIN), it is shown as a possible subdomain takeover. Services known to let a third party recreate a deleted resource name (Microsoft Azure, AWS Elastic Beanstalk, Discourse) are rated Danger. Because the check uses DNS only, abandoned resources on services that answer for any name (such as S3 and GitHub Pages) are not detected. To check a subdomain other than www, enter that name.'
+        'If the target name of a CNAME does not exist (NXDOMAIN), it is shown as a possible subdomain takeover. Services known to let a third party recreate a deleted resource name (Microsoft Azure, AWS Elastic Beanstalk, Discourse) are rated Danger. The optional HTTP/HTTPS check only reports response status and does not assess takeover possibility.',
+        'When enabled, the HTTP/HTTPS check sends HEAD requests to CNAME owner names within domains allowlisted by the administrator. It does not retrieve response bodies or follow redirects. To check a subdomain other than www, enter that name or use "Also check subdomains".'
     ];
     document.getElementById('about-list').replaceChildren(...aboutItems.map(text => el('li', {}, text)));
 }
@@ -450,6 +492,32 @@ function renderSummary(result) {
     }
     if (notes.length) summary.append(el('ul', { className: 'compact notes' }, notes.map(note => el('li', {}, note))));
     return summary;
+}
+
+function renderHttpChecks(info) {
+    if (!info) return [];
+    const statusText = status => status.status === 'RESPONSE'
+        ? String(status.statusCode)
+        : (t.httpStatus[status.error] || status.error || status.status);
+    const rows = info.results.map(result => el('tr', {},
+        el('td', { className: 'mono' }, result.name),
+        el('td', {}, statusText(result.http)),
+        el('td', {}, statusText(result.https))
+    ));
+    return [
+        el('h3', {}, t.httpChecksTitle),
+        el('p', { className: 'notes' }, t.httpChecksDescription),
+        el('p', { className: 'muted' }, t.httpChecksSummary(info)),
+        info.skipped > 0 ? el('p', { className: 'muted' }, t.httpChecksSkipped(info.skipped)) : null,
+        rows.length ? el('div', { className: 'table-wrapper' }, el('table', {},
+            el('thead', {}, el('tr', {}, [
+                isEnglish ? 'CNAME owner' : 'CNAME の参照元',
+                'HTTP',
+                'HTTPS'
+            ].map(label => el('th', {}, label)))),
+            el('tbody', {}, rows)
+        )) : el('p', { className: 'muted' }, t.noHttpCandidates)
+    ].filter(Boolean);
 }
 
 // 参照先が使えない (使えなくなる) 状態なら参照を外す対処を、期限が近いだけなら更新の確認を示す。
@@ -574,6 +642,8 @@ async function startCheck() {
     url.searchParams.set('domain', domain);
     if (subdomainsCheckbox.checked) url.searchParams.set('subdomains', '1');
     else url.searchParams.delete('subdomains');
+    if (httpCheckCheckbox.checked) url.searchParams.set('http', '1');
+    else url.searchParams.delete('http');
     window.history.replaceState(null, '', url);
 
     startButton.disabled = true;
@@ -582,7 +652,11 @@ async function startCheck() {
         const response = await fetch(apiUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ domain, ct: subdomainCheckEnabled && subdomainsCheckbox.checked })
+            body: JSON.stringify({
+                domain,
+                ct: subdomainCheckEnabled && subdomainsCheckbox.checked,
+                http: httpCheckEnabled && httpCheckCheckbox.checked
+            })
         });
         const result = await response.json().catch(() => ({ success: false, error: 'INTERNAL_ERROR' }));
         if (!response.ok || !result.success) {
@@ -594,6 +668,7 @@ async function startCheck() {
             ...renderDanglingCnames(result),
             el('h3', {}, t.domainsTitle),
             renderDomains(result),
+            ...renderHttpChecks(result.httpChecks),
             el('h3', {}, t.referencesTitle),
             renderReferences(result)
         );
@@ -616,6 +691,7 @@ languageSwitch.addEventListener('click', event => {
     const domain = normalizeUserDomain(domainInput.value);
     if (domain) targetUrl.searchParams.set('domain', domain);
     if (subdomainsCheckbox.checked) targetUrl.searchParams.set('subdomains', '1');
+    if (httpCheckCheckbox.checked) targetUrl.searchParams.set('http', '1');
     window.location.href = targetUrl.href;
 });
 
@@ -627,6 +703,7 @@ document.getElementById('check-form').addEventListener('submit', event => {
 
 const urlParams = new URLSearchParams(window.location.search);
 subdomainsCheckbox.checked = subdomainCheckEnabled && urlParams.get('subdomains') === '1';
+httpCheckCheckbox.checked = httpCheckEnabled && urlParams.get('http') === '1';
 if (urlParams.has('domain')) {
     const initialDomain = normalizeUserDomain(urlParams.get('domain'));
     if (initialDomain) {

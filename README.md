@@ -53,6 +53,8 @@ NXDOMAIN は、登録されていても停止 (hold) などで DNS から除か�
 
 判定は DNS だけで行い、HTTP の応答内容は確認しません。そのため、存在しない名前にもワイルドカードで応答するサービス (Amazon S3、GitHub Pages、Heroku など) のリソースの放置は検出できません。また、既定で調べる CNAME レコードは入力したドメイン名と `www.` 付きのドメイン名だけです。他のサブドメインは、次の「サブドメインを調べる」を使うか、そのドメイン名を入力して調べてください。
 
+管理者が HTTP 検査を有効にした場合は、既に見つかった CNAME の参照元ホスト名に HTTP/HTTPS の `HEAD /` を送り、応答コードだけを表示できます。応答本文は取得せず、サービス固有の判定やテイクオーバー可能性の判定は行いません。許可ドメイン内の名前だけが対象で、DNS 解決結果に非公開アドレスが含まれる場合は接続をブロックします。リダイレクトも追いません。この情報だけでリソースの取得可能性を判断しないでください。
+
 ### サブドメインを調べる
 
 DNS には、ゾーン内の名前を一覧する方法がありません。そこで、画面の「サブドメインも調べる」(API では `ct`) を選ぶと、[Certificate Transparency](https://certificate.transparency.dev/) (CT) ログに記録された、入力したドメイン名の下の名前を集めて、それぞれの CNAME レコードを調べます。判定は、上の「サブドメインテイクオーバー」と同じです。
@@ -83,6 +85,14 @@ HOST=127.0.0.1 PORT=3004 SUBDOMAIN_CHECK_ENABLED=1 npm start
 
 `SUBDOMAIN_CHECK_ENABLED` が未設定または `1` 以外の場合、`ct: true` と `subdomains` を指定した API リクエストは `403 SUBDOMAIN_CHECK_DISABLED` で拒否されます。ローカル利用では必要に応じて有効にし、外部に公開する場合は、対象ドメインの権限確認を行うなど運用に応じた制限を設けてください。
 
+HTTP/HTTPS の応答状態を確認する場合は、`HTTP_CHECK_ENABLED=1` と、管理者が確認を許可する登録単位のドメイン名を `HTTP_CHECK_ALLOWED_DOMAINS` にカンマ区切りで指定します。例の `example.com` は、そのドメイン名と配下の名前だけを許可します。HTTP 検査を有効にして許可リストを設定しない場合、サーバーは起動しません。
+
+```sh
+HTTP_CHECK_ENABLED=1 HTTP_CHECK_ALLOWED_DOMAINS=example.com npm start
+```
+
+API では `http: true` を指定した場合だけ検査します。HTTP 検査は DNS/RDAP の重大度を変更せず、HTTP と HTTPS の応答コードを補足情報として返します。外部公開する場合は、許可リストに管理対象ドメインだけを設定し、必要に応じて認証もリバースプロキシ側で設定してください。
+
 ブラウザーで `http://127.0.0.1:3004/` (英語版は `/en/`) にアクセスします。URL の `domain` パラメーターで調査対象を指定することもできます。
 
 ```text
@@ -100,14 +110,14 @@ curl -s -X POST -H 'Content-Type: application/json' \
   -d '{"domain":"example.com"}' http://127.0.0.1:3004/api/check
 ```
 
-サブドメインを調べる場合は、`ct` に `true` を、調べる名前を直接指定する場合は、入力したドメイン名の下のホスト名の配列を `subdomains` に指定します (100 件まで)。
+サブドメインを調べる場合は、`ct` に `true` を、調べる名前を直接指定する場合は、入力したドメイン名の下のホスト名の配列を `subdomains` に指定します (100 件まで)。HTTP/HTTPS の応答状態を確認する場合は `http` に `true` を指定します (サーバー設定と許可リストが必要です)。
 
 ```sh
 curl -s -X POST -H 'Content-Type: application/json' \
-  -d '{"domain":"example.com","ct":true,"subdomains":["shop.example.com"]}' http://127.0.0.1:3004/api/check
+  -d '{"domain":"example.com","ct":true,"subdomains":["shop.example.com"],"http":true}' http://127.0.0.1:3004/api/check
 ```
 
-応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`)、集めた参照 (`references`。参照先が存在しない CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数、DNS 問い合わせに失敗した名前 (`failed`)、CT ログの取得状況 (`subdomains`) も含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`SUBDOMAIN_CHECK_DISABLED`、`RATE_LIMITED`、`BUSY` など) で返します。
+応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`)、集めた参照 (`references`。参照先が存在しない CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数、DNS 問い合わせに失敗した名前 (`failed`)、CT ログの取得状況 (`subdomains`) も含まれます。`http: true` の場合は、CNAME 参照元の HTTP/HTTPS 状態 (`httpChecks`) も含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`SUBDOMAIN_CHECK_DISABLED`、`HTTP_CHECK_DISABLED`、`HTTP_CHECK_NOT_ALLOWED`、`RATE_LIMITED`、`BUSY` など) で返します。
 
 ## 制限
 
@@ -116,6 +126,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
 - 1 クライアントあたり 1 分間に 6 回まで、同時に 1 件まで検査できます。サーバー全体では同時に 4 件までです。
 - RDAP は bootstrap に登録された HTTPS の URL だけに問い合わせ、リダイレクトはたどりません。応答は 512 KiB まで、タイムアウトは 8 秒です。結果は 1 時間 (失敗は 1 分) キャッシュします。
 - CT ログの検索は、1 つのサービスあたり 15 秒、応答は 8 MiB までで、リダイレクトはたどりません。結果は 1 時間 (失敗は 1 分) キャッシュします。
+- HTTP 検査は許可ドメイン内で見つかった CNAME 参照元の名前に限り、最大 10 件を調べます。HTTP/HTTPS ごとに 4 秒で打ち切り、`HEAD /` の応答コードだけを取得します。本文は取得せず、リダイレクトをたどりません。DNS 解決結果を接続先に固定し、全アドレスが公開アドレスでなければ接続しません。
 - API の JSON リクエスト本文は 32 KiB までです。
 - このバージョンでは NS レコードと CNAME レコードだけを調べます。MX、SRV、SPF の `include:`、DMARC の報告先などは対象外です。
 - 参照先のドメイン名の NS レコードがさらに別のドメイン名を参照している場合 (2 段目以降の参照) は調べません。
