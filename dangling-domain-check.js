@@ -322,7 +322,9 @@ async function collectReferences(target, ctx) {
         }
     }
 
-    Object.assign(zone, evaluateZone(zone));
+    if (!ctx.signal?.aborted && !ctx.queryBudget.exhausted) {
+        Object.assign(zone, evaluateZone(zone));
+    }
 
     const cnameStarts = [target];
     if (zone.apex === target) cnameStarts.push(`www.${target}`);
