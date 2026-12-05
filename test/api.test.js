@@ -61,13 +61,15 @@ test('画面は日本語と英語で返し、インラインスクリプトを C
 
     await withServer(dependencies, async base => {
         const ja = await fetch(`${base}/`);
-        assert.match(await ja.text(), /<html lang="ja">/);
+        const jaHtml = await ja.text();
+        assert.match(jaHtml, /<html lang="ja">/);
+        assert.match(jaHtml, /<title>DNS参照先の失効・放置チェッカー<\/title>/);
         const csp = ja.headers.get('content-security-policy');
         assert.match(csp, new RegExp(`'sha256-${hash.replace(/[+/]/g, '\\$&')}'`));
         assert.doesNotMatch(csp, /unsafe-inline'[^;]*script|script-src[^;]*unsafe-inline/);
 
         const en = await (await fetch(`${base}/en/`)).text();
         assert.match(en, /<html lang="en">/);
-        assert.match(en, /<title>Dangling Domain Checker<\/title>/);
+        assert.match(en, /<title>DNS Reference Expiration and Abandonment Checker<\/title>/);
     });
 });

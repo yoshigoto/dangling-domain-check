@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>ドメイン失効参照チェッカー</title>
+    <title>DNS参照先の失効・放置チェッカー</title>
     <style>
         body {
             font-family: sans-serif;
@@ -112,7 +112,7 @@
 
 <div class="container">
     <header class="page-header">
-        <h2 id="page-title">🪝 ドメイン失効参照チェッカー</h2>
+        <h2 id="page-title">🪝 DNS参照先の失効・放置チェッカー</h2>
         <a id="language-switch" class="language-switch" href="/en/">English</a>
     </header>
     <p id="lead" class="lead">NS レコードや CNAME レコードが参照するドメイン名が、失効して第三者に登録できる状態になっていないか、CNAME レコードが削除済みのクラウドサービスなどを参照したままになっていないか (サブドメインテイクオーバー) を調べます。どちらも、第三者に名前解決の結果を乗っ取られるおそれがあります。</p>
@@ -330,9 +330,9 @@ const MESSAGES = {
 const t = isEnglish ? MESSAGES.en : MESSAGES.ja;
 
 if (isEnglish) {
-    document.title = 'Dangling Domain Checker';
+    document.title = 'DNS Reference Expiration and Abandonment Checker';
     const englishLabels = {
-        'page-title': '🪝 Dangling Domain Checker',
+        'page-title': '🪝 DNS Reference Expiration and Abandonment Checker',
         'lead': 'Checks whether the domain names referenced by NS and CNAME records have expired and can be registered by anyone, and whether CNAME records still point to deleted cloud resources (subdomain takeover). Both can let a third party take over name resolution.',
         'domain-label': 'Domain name to check',
         'start-btn': 'Start check',

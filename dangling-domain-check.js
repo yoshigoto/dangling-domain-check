@@ -701,7 +701,7 @@ function createApp(dependencies = {}) {
     app.get(['/', '/en', '/en/'], (req, res) => {
         const html = req.path.startsWith('/en')
             ? indexHtml.replace('<html lang="ja">', '<html lang="en">')
-                .replace('<title>ドメイン失効参照チェッカー</title>', '<title>Dangling Domain Checker</title>')
+                .replace('<title>DNS参照先の失効・放置チェッカー</title>', '<title>DNS Reference Expiration and Abandonment Checker</title>')
             : indexHtml;
         res.type('html').send(html);
     });
