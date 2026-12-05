@@ -76,7 +76,36 @@ test('subdomains と ct は入力したドメイン名の下の名前と真偽�
         const response = await post({ domain: 'example.com', subdomains: ['A.example.com', 'a.example.com'] });
         assert.equal(response.status, 200);
         const result = await response.json();
-        assert.deepEqual(result.subdomains, { candidates: 1, checked: 1, skipped: 0, ct: { status: 'NOT_REQUESTED' } });
+        assert.deepEqual(result.subdomains, {
+            candidates: 1,
+            checked: 0,
+            skipped: 0,
+            failed: [{ name: 'a.example.com', error: 'NO_NS_ADDRESS' }],
+            ct: { status: 'NOT_REQUESTED' }
+        });
+        assert.equal(result.incomplete, true);
+    }, { subdomainCheckEnabled: true });
+});
+
+test('最大長に近い名前を100件含む有効なリクエストを受け付ける', async () => {
+    const longName = `h${'a'.repeat(62)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(45)}.example.com`;
+    const body = JSON.stringify({ domain: 'example.com', subdomains: Array(100).fill(longName) });
+    assert.ok(Buffer.byteLength(body) > 16 * 1024);
+    await withServer(dependencies, async base => {
+        const response = await fetch(`${base}/api/check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body
+        });
+        assert.equal(response.status, 200);
+        const result = await response.json();
+        assert.deepEqual(result.subdomains, {
+            candidates: 1,
+            checked: 0,
+            skipped: 0,
+            failed: [{ name: longName, error: 'NO_NS_ADDRESS' }],
+            ct: { status: 'NOT_REQUESTED' }
+        });
     }, { subdomainCheckEnabled: true });
 });
 

@@ -452,7 +452,7 @@ test('指定したサブドメインの CNAME をたどり、宙に浮いた参�
     assert.equal(app.targetOutcome, 'NXDOMAIN');
     assert.equal(app.reason, 'DANGLING_CNAME');
     assert.equal(result.severity, 'warning');
-    assert.deepEqual(result.subdomains, { candidates: 5, checked: 5, skipped: 0, ct: { status: 'NOT_REQUESTED' } });
+    assert.deepEqual(result.subdomains, { candidates: 5, checked: 5, skipped: 0, failed: [], ct: { status: 'NOT_REQUESTED' } });
     assert.equal(result.incomplete, false);
     // ゾーンの権威サーバーから直接問い合わせ、ルートへは問い合わせない。
     assert.ok(!world.queries.some(query => query.startsWith('198.41.0.4|') && /(shop|app|blog|plain|missing)\.example\.com/.test(query)));
@@ -468,9 +468,29 @@ test('CT ログの名前と指定した名前を重複なく統合し、入力�
         ...world.dependencies, lookupCt, useCt: true, requestedSubdomains: ['shop.example.com'], now: () => NOW
     });
 
-    assert.deepEqual(result.subdomains, { candidates: 2, checked: 2, skipped: 0, ct: { status: 'OK', source: 'crt.sh', count: 3 } });
+    assert.deepEqual(result.subdomains, { candidates: 2, checked: 2, skipped: 0, failed: [], ct: { status: 'OK', source: 'crt.sh', count: 3 } });
     assert.ok(result.references.some(reference => reference.owner === 'app.example.com'));
     assert.equal(result.severity, 'warning');
+});
+
+test('サブドメインの DNS 問い合わせ失敗は失敗名を示し、不完全な結果にする', async () => {
+    const world = healthyWorld();
+    const query = world.dependencies.queryDirectlyUDP;
+    world.dependencies.queryDirectlyUDP = async (name, serverIp, cache, qType, options) => {
+        if (name === 'timeout.example.com' && qType === 'A') {
+            return { error: 'TIMEOUT', name, serverIp, qType };
+        }
+        return query(name, serverIp, cache, qType, options);
+    };
+    const result = await checkDomain('example.com', {
+        ...world.dependencies,
+        requestedSubdomains: ['timeout.example.com'],
+        now: () => NOW
+    });
+
+    assert.equal(result.subdomains.checked, 0);
+    assert.deepEqual(result.subdomains.failed, [{ name: 'timeout.example.com', error: 'TIMEOUT' }]);
+    assert.equal(result.incomplete, true);
 });
 
 test('CT ログを取得できない場合は不完全な結果とし、無効の場合は使わない', async () => {

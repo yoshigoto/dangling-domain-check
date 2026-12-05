@@ -366,19 +366,22 @@ async function followCnameChain(start, ctx, references, zoneStart = null) {
     let previousReference = null;
     const visited = new Set([current]);
     for (let i = 0; i <= MAX_CNAME_CHAIN; i++) {
-        if (ctx.signal?.aborted) break;
+        if (ctx.signal?.aborted) return { complete: false, error: 'ABORTED' };
         const result = await walk(current);
         if (previousReference) previousReference.targetOutcome = result.outcome === 'ERROR' ? (result.error || 'ERROR') : result.outcome;
-        if (result.outcome !== 'CNAME' || i === MAX_CNAME_CHAIN) break;
+        if (result.outcome === 'ERROR') return { complete: false, error: result.error || 'ERROR' };
+        if (result.outcome !== 'CNAME') return { complete: true };
+        if (i === MAX_CNAME_CHAIN) return { complete: false, error: 'MAX_CNAME_CHAIN' };
         previousReference = { type: 'CNAME', owner: current, value: result.target, targetOutcome: null };
         references.push(previousReference);
         if (visited.has(result.target)) {
             previousReference.targetOutcome = 'CNAME_LOOP';
-            break;
+            return { complete: true };
         }
         visited.add(result.target);
         current = result.target;
     }
+    return { complete: true };
 }
 
 async function probeRegistrableDomain(domain, ctx) {
@@ -569,26 +572,37 @@ async function searchCrtSh(domain, signal, fetchImpl) {
     const url = `${CT_CRTSH_URL}?q=${encodeURIComponent(`%.${domain}`)}&output=json&deduplicate=Y`;
     const { httpStatus, json } = await fetchCtJson(url, signal, fetchImpl);
     if (httpStatus !== 200) return { detail: `HTTP ${httpStatus}` };
+    if (!Array.isArray(json)) return { detail: 'INVALID_RESPONSE' };
     return { entries: json };
 }
 
 // Cert Spotter は発行の古い順に最大でページ単位で返すため、ページ数の上限に達したら一部だけを取得したものとして扱う。
-async function searchCertSpotter(domain, signal, fetchImpl) {
+async function searchCertSpotter(domain, signal, fetchImpl, timeoutMs = CT_TIMEOUT_MS) {
     const entries = [];
     let after = null;
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const sourceSignal = combineSignals([signal, deadline]);
     for (let page = 0; page < CT_CERTSPOTTER_MAX_PAGES; page++) {
         const url = `${CT_CERTSPOTTER_URL}?domain=${encodeURIComponent(domain)}&include_subdomains=true&expand=dns_names`
-            + (after ? `&after=${encodeURIComponent(after)}` : '');
-        const { httpStatus, json } = await fetchCtJson(url, signal, fetchImpl);
+            + (after === null ? '' : `&after=${encodeURIComponent(after)}`);
+        let response;
+        try {
+            response = await fetchCtJson(url, sourceSignal, fetchImpl);
+        } catch (error) {
+            if (deadline.aborted && !signal?.aborted && entries.length > 0) return { entries, partial: true };
+            throw error;
+        }
+        const { httpStatus, json } = response;
         if (httpStatus !== 200) return { detail: `HTTP ${httpStatus}` };
-        if (!Array.isArray(json) || json.length === 0) return { entries };
+        if (!Array.isArray(json)) return { detail: 'INVALID_RESPONSE' };
+        if (json.length === 0) return { entries };
         for (const issuance of json) {
             if (Array.isArray(issuance?.dns_names)) {
                 entries.push({ name_value: issuance.dns_names.filter(name => typeof name === 'string').join('\n'), entry_timestamp: issuance.not_before });
             }
         }
         after = json.at(-1)?.id;
-        if (after === undefined || after === null) return { entries };
+        if (typeof after !== 'string' && typeof after !== 'number') return { entries, partial: true };
     }
     return { entries, partial: true };
 }
@@ -717,23 +731,27 @@ async function enumerateSubdomains(target, zoneStart, ctx, references, dependenc
 
     const candidates = [...new Set([...(dependencies.requestedSubdomains || []), ...ctNames])].filter(name => name !== target);
     const selected = candidates.slice(0, MAX_SUBDOMAINS);
-    let processed = 0;
     // 並行して調べても結果の順序が変わらないよう、名前ごとの参照を集めてから、候補の順に統合する。
     const found = await runWithConcurrency(selected, PROBE_CONCURRENCY, async name => {
         const local = [];
-        if (ctx.signal?.aborted) return local;
-        await followCnameChain(name, ctx, local, zoneStart);
-        processed++;
-        return local;
+        const status = await followCnameChain(name, ctx, local, zoneStart);
+        return { name, references: local, ...status };
     });
     const known = new Set(references.filter(reference => reference.type === 'CNAME').map(reference => `${reference.owner}|${reference.value}`));
-    for (const reference of found.flat()) {
+    for (const reference of found.flatMap(item => item.references)) {
         const key = `${reference.owner}|${reference.value}`;
         if (known.has(key)) continue;
         known.add(key);
         references.push(reference);
     }
-    return { candidates: candidates.length, checked: processed, skipped: candidates.length - selected.length, ct };
+    const failed = found.filter(item => !item.complete).map(({ name, error }) => ({ name, error }));
+    return {
+        candidates: candidates.length,
+        checked: found.length - failed.length,
+        skipped: candidates.length - selected.length,
+        failed,
+        ct
+    };
 }
 
 async function checkDomain(target, dependencies = {}) {
@@ -794,7 +812,8 @@ async function checkDomain(target, dependencies = {}) {
         severity: overall,
         rdapEnabled,
         incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0
-            || subdomains?.skipped > 0 || subdomains?.ct.status === 'ERROR' || subdomains?.ct.partial === true,
+            || subdomains?.skipped > 0 || subdomains?.failed.length > 0
+            || subdomains?.ct.status === 'ERROR' || subdomains?.ct.partial === true,
         queryLimitExceeded: ctx.queryBudget.exhausted === true,
         aborted: signal?.aborted === true,
         checkedAt: new Date(now).toISOString()
@@ -914,7 +933,7 @@ function createApp(dependencies = {}) {
         });
         next();
     });
-    app.use(express.json({ limit: '16kb' }));
+    app.use(express.json({ limit: '32kb' }));
     app.get(['/', '/en', '/en/'], (req, res) => {
         const enabled = dependencies.subdomainCheckEnabled === true;
         const language = req.path.startsWith('/en') ? 'en' : 'ja';
@@ -962,6 +981,7 @@ export {
     lookupCt,
     lookupRdap,
     parseCtNames,
+    searchCertSpotter,
     normalizeUserDomain,
     parseRdapDomain,
     probeRegistrableDomain,

@@ -242,6 +242,7 @@ const MESSAGES = {
             zoneLame: (apex, status) => `${apex} は親ゾーンから委任されていますが、委任先のネームサーバーが権威を持って応答しませんでした (${status})。DNS 事業者側でゾーンが削除されている場合、第三者が同じ名前のゾーンを作成して乗っ取れる可能性があります。不要な委任は親ゾーンから削除してください。一時的な通信障害の可能性もあります。`,
             rdapDisabled: 'このサーバーでは RDAP の確認を無効にしています。',
             subdomains: info => `サブドメイン: ${info.candidates} 件の名前のうち ${info.checked} 件の CNAME レコードを調べました${info.ct.source ? ` (CT ログ: ${info.ct.source})` : ''}。`,
+            subdomainsFailed: failures => `DNS の状態を確認できなかった名前: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
             subdomainsSkipped: count => `調べるサブドメインの数の上限を超えたため、${count} 件は調べていません。`,
             ctPartial: 'CT ログの一部しか取得できなかったため、見つからないサブドメインがあります。',
             ctError: detail => `CT ログを取得できなかったため、サブドメインを調べられませんでした (${detail || '-'})。`,
@@ -334,6 +335,7 @@ const MESSAGES = {
             zoneLame: (apex, status) => `${apex} is delegated by its parent zone, but the delegated name servers did not respond authoritatively (${status}). If the zone was deleted at the DNS provider, a third party may be able to create a zone with the same name and take it over. Remove unneeded delegations from the parent zone. A temporary network failure is also possible.`,
             rdapDisabled: 'RDAP lookups are disabled on this server.',
             subdomains: info => `Subdomains: checked the CNAME records of ${info.checked} of ${info.candidates} names${info.ct.source ? ` (CT log: ${info.ct.source})` : ''}.`,
+            subdomainsFailed: failures => `Could not determine DNS status for: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
             subdomainsSkipped: count => `${count} subdomain(s) were not checked because the limit on the number of subdomains was exceeded.`,
             ctPartial: 'Only part of the CT log could be retrieved, so some subdomains may not be found.',
             ctError: detail => `Could not retrieve the CT log, so subdomains were not checked (${detail || '-'}).`,
@@ -441,6 +443,7 @@ function renderSummary(result) {
         if (info.ct.status === 'ERROR') notes.push(t.notes.ctError(info.ct.detail));
         else if (info.ct.status === 'DISABLED') notes.push(t.notes.ctDisabled);
         else if (info.candidates > 0 || info.ct.status === 'OK') notes.push(t.notes.subdomains(info));
+        if (info.failed?.length) notes.push(t.notes.subdomainsFailed(info.failed));
         if (info.ct.partial) notes.push(t.notes.ctPartial);
         if (info.skipped > 0) notes.push(t.notes.subdomainsSkipped(info.skipped));
     }

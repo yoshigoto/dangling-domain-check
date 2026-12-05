@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { lookupCt, parseCtNames } from '../dangling-domain-check.js';
+import { lookupCt, parseCtNames, searchCertSpotter } from '../dangling-domain-check.js';
 
 function createFetch(handler) {
     const calls = [];
@@ -56,12 +56,66 @@ test('crt.sh が失敗したら Cert Spotter で代替し、ページ数の上�
     assert.ok(calls.slice(1).every(call => call.url.startsWith('https://api.certspotter.com/v1/issuances?domain=fallback.com&include_subdomains=true')));
 });
 
+test('crt.sh の不正な JSON 形状は失敗として扱い、Cert Spotter に代替する', async () => {
+    const { fetchImpl, calls } = createFetch(url => {
+        if (url.startsWith('https://crt.sh/')) return json({ error: 'temporarily unavailable' });
+        return json([]);
+    });
+    const result = await lookupCt('invalid-shape.com', { fetchImpl });
+
+    assert.deepEqual(result, { status: 'OK', source: 'certspotter', names: [] });
+    assert.equal(calls.length, 2);
+});
+
 test('Cert Spotter は空のページで最後までたどったものとして扱う', async () => {
     const { fetchImpl } = createFetch(url => {
         if (url.startsWith('https://crt.sh/')) return json({}, 504);
         return new URL(url).searchParams.has('after') ? json([]) : json([{ id: '1', dns_names: ['a.complete.com'], not_before: '2024-01-01T00:00:00Z' }]);
     });
     assert.deepEqual(await lookupCt('complete.com', { fetchImpl }), { status: 'OK', source: 'certspotter', names: ['a.complete.com'] });
+});
+
+test('Cert Spotter の不正応答は失敗、最終 ID 欠落は部分結果として扱う', async () => {
+    const invalid = await lookupCt('invalid-certspotter.com', {
+        fetchImpl: createFetch(url => url.startsWith('https://crt.sh/') ? json({}, 502) : json({ error: 'bad response' })).fetchImpl
+    });
+    assert.deepEqual(invalid, { status: 'ERROR', detail: 'crt.sh HTTP 502, certspotter INVALID_RESPONSE' });
+
+    const missingId = await lookupCt('missing-id.com', {
+        fetchImpl: createFetch(url => url.startsWith('https://crt.sh/')
+            ? json({}, 502)
+            : json([{ dns_names: ['a.missing-id.com'], not_before: '2024-01-01T00:00:00Z' }])).fetchImpl
+    });
+    assert.deepEqual(missingId, {
+        status: 'OK',
+        source: 'certspotter',
+        names: ['a.missing-id.com'],
+        partial: true
+    });
+});
+
+test('Cert Spotter の複数ページでタイムアウトを共有する', async () => {
+    let calls = 0;
+    const fetchImpl = async (url, { signal }) => {
+        calls++;
+        if (calls === 1) return json([{ id: '1', dns_names: ['a.timeout.com'], not_before: '2024-01-01T00:00:00Z' }]);
+        return new Promise((resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+    };
+    const keepAlive = setTimeout(() => {}, 100);
+    let result;
+    try {
+        result = await searchCertSpotter('timeout.com', undefined, fetchImpl, 20);
+    } finally {
+        clearTimeout(keepAlive);
+    }
+
+    assert.equal(calls, 2);
+    assert.deepEqual(result, {
+        entries: [{ name_value: 'a.timeout.com', entry_timestamp: '2024-01-01T00:00:00Z' }],
+        partial: true
+    });
 });
 
 test('CT ログの取得失敗は、状態を示す ERROR として返す', async () => {
