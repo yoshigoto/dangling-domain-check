@@ -1,0 +1,702 @@
+import express from 'express';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { getDomain } from 'tldts';
+import {
+    isPublicDnsServerAddress,
+    normalizeDnsName,
+    isSubdomainOrEqual,
+    isValidReferral,
+    getReferralNameserverCandidates,
+    createQueryBudget,
+    queryDirectlyUDP,
+    resolveServerIPs,
+    ROOT_SERVER_IPS
+} from 'dns-self-resolver';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// 再送・TCP フォールバックを含む、1 リクエストあたりの DNS メッセージ送信数の上限。
+const MAX_QUERIES_PER_CHECK = 1000;
+const CHECK_TIMEOUT_MS = 60000;
+// 1 回の検査で調べる登録単位のドメイン数の上限。
+const MAX_REGISTRABLE_DOMAINS = 20;
+const MAX_CNAME_CHAIN = 8;
+const MAX_REFERRAL_DEPTH = 16;
+// 1 段の委任で問い合わせるサーバーアドレス数と、glue のない NS 名を解決する数の上限。
+const MAX_SERVER_ATTEMPTS_PER_STEP = 6;
+const MAX_GLUELESS_NS_PER_STEP = 4;
+const PROBE_CONCURRENCY = 4;
+const EXPIRY_WARNING_DAYS = 30;
+const AUTHORITATIVE_ANSWER = 0x400;
+
+const RDAP_BOOTSTRAP_URL = 'https://data.iana.org/rdap/dns.json';
+const RDAP_BOOTSTRAP_TTL_MS = 24 * 60 * 60 * 1000;
+const RDAP_BOOTSTRAP_FAILURE_TTL_MS = 5 * 60 * 1000;
+const RDAP_TIMEOUT_MS = 8000;
+const RDAP_MAX_BYTES = 512 * 1024;
+const RDAP_RESULT_TTL_MS = 60 * 60 * 1000;
+const RDAP_ERROR_TTL_MS = 60 * 1000;
+const RDAP_CACHE_MAX_ENTRIES = 1000;
+
+const MAX_CONCURRENT_CHECKS = 4;
+const MAX_CONCURRENT_CHECKS_PER_CLIENT = 1;
+const RATE_LIMIT_WINDOW_MS = 60000;
+const RATE_LIMIT_MAX_REQUESTS_PER_CLIENT = 6;
+
+const SEVERITY_ORDER = ['ok', 'caution', 'warning', 'danger'];
+
+const indexHtml = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+const inlineScriptHashes = [...indexHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+    .map(([, script]) => `'sha256-${crypto.createHash('sha256').update(script, 'utf8').digest('base64')}'`);
+const CONTENT_SECURITY_POLICY = [
+    "default-src 'none'",
+    `script-src ${inlineScriptHashes.join(' ') || "'none'"}`,
+    "style-src 'unsafe-inline'",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'"
+].join('; ');
+
+function normalizeUserDomain(value) {
+    const raw = String(value || '').trim();
+    if (!raw) return '';
+    const candidate = raw.replace(/^https?:\/\//i, '').replace(/\/$/, '');
+    const normalized = normalizeDnsName(candidate);
+    if (!normalized || normalized === 'localhost' || normalized.length > 253) return '';
+    if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(normalized)) {
+        return '';
+    }
+    return normalized;
+}
+
+// 登録単位のドメイン (Public Suffix List の ICANN セクションに基づく)。
+// 私的なサフィックス (github.io など) はレジストリでの登録単位ではないため使わない。
+function getRegistrableDomain(hostname) {
+    const name = normalizeDnsName(hostname);
+    if (!name) return null;
+    return getDomain(name, { allowPrivateDomains: false }) || null;
+}
+
+function shuffle(list) {
+    const result = [...list];
+    for (let i = result.length - 1; i > 0; i--) {
+        const j = crypto.randomInt(i + 1);
+        [result[i], result[j]] = [result[j], result[i]];
+    }
+    return result;
+}
+
+function isIpLiteral(value) {
+    return typeof value === 'string' && (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(value) || value.includes(':'));
+}
+
+function createCheckContext(dependencies, signal) {
+    const usesDefaultTransport = !dependencies.queryDirectlyUDP;
+    const query = dependencies.queryDirectlyUDP || queryDirectlyUDP;
+    const resolveIPs = dependencies.resolveServerIPs || resolveServerIPs;
+    // 宛先制限は実ネットワークへ送信する既定トランスポートに適用する (テスト用モック等は対象外)。
+    const isAllowedServerIP = dependencies.isAllowedServerIP
+        || (usesDefaultTransport ? isPublicDnsServerAddress : () => true);
+    const queryBudget = dependencies.queryBudget || createQueryBudget(MAX_QUERIES_PER_CHECK);
+    const cache = new Map();
+
+    const queryFunction = async (name, serverIp, dnsCache, qType, options = {}) => {
+        if (!isAllowedServerIP(serverIp)) {
+            return { error: 'BLOCKED_ADDRESS', name, serverIp, qType, retryable: false };
+        }
+        try {
+            return await query(name, serverIp, dnsCache, qType, {
+                ...(typeof options === 'boolean' ? { useEdns: options } : options),
+                isAllowedServerIP,
+                queryBudget,
+                ...(signal ? { signal } : {})
+            });
+        } catch (error) {
+            return { error: 'QUERY_EXCEPTION', name, serverIp, qType, detail: error?.message };
+        }
+    };
+
+    const resolveNs = async (nsName) => {
+        try {
+            const addresses = await resolveIPs(nsName, {
+                queryDirectlyUDP: queryFunction,
+                isAllowedServerIP,
+                queryBudget,
+                dnsResponseCache: cache,
+                ...(signal ? { signal } : {}),
+                // 検査ごとに作るラッパーでも、既定の通信経路ならネームサーバー IP キャッシュを共有する。
+                ...(usesDefaultTransport ? { cacheScope: 'dangling-domain-check' } : {})
+            });
+            return Array.isArray(addresses) ? addresses.filter(isIpLiteral) : [];
+        } catch {
+            return [];
+        }
+    };
+
+    return {
+        query: queryFunction,
+        resolveNs,
+        cache,
+        signal,
+        queryBudget,
+        rootServers: dependencies.rootServers || ROOT_SERVER_IPS
+    };
+}
+
+async function queryCandidates(candidates, name, qType, ctx) {
+    let lastError = 'NO_SERVER_ADDRESS';
+    let attempts = 0;
+    let gluelessResolutions = 0;
+    for (const candidate of candidates) {
+        if (ctx.signal?.aborted) return { error: 'ABORTED' };
+        if (attempts >= MAX_SERVER_ATTEMPTS_PER_STEP) break;
+        let addresses;
+        if (candidate.ip) {
+            addresses = [candidate.ip];
+        } else {
+            if (gluelessResolutions >= MAX_GLUELESS_NS_PER_STEP) continue;
+            gluelessResolutions++;
+            addresses = await ctx.resolveNs(candidate.nsName);
+            if (addresses.length === 0) {
+                lastError = 'NO_NS_ADDRESS';
+                continue;
+            }
+        }
+        for (const ip of addresses.slice(0, 2)) {
+            if (attempts >= MAX_SERVER_ATTEMPTS_PER_STEP) break;
+            attempts++;
+            const response = await ctx.query(name, ip, ctx.cache, qType, {});
+            if (response?.error) {
+                lastError = response.error;
+                if (response.error === 'ABORTED' || response.error === 'QUERY_LIMIT_EXCEEDED') {
+                    return { error: response.error };
+                }
+                continue;
+            }
+            // REFUSED や SERVFAIL は不在の証明にならないため、次のサーバーを試す。
+            if (response?.rcode && response.rcode !== 'NOERROR' && response.rcode !== 'NXDOMAIN') {
+                lastError = response.rcode;
+                continue;
+            }
+            return { response, server: { ip, nsName: candidate.nsName } };
+        }
+    }
+    return { error: lastError };
+}
+
+function buildReferralCandidates(nsRecords, additionals, delegatedZone, serverZone) {
+    const { candidates } = getReferralNameserverCandidates(nsRecords, additionals, delegatedZone, {
+        gluePolicy: 'strict', serverZone
+    });
+    const nsNames = [];
+    const addressed = [];
+    const glueless = [];
+    for (const candidate of candidates) {
+        if (!candidate.nsName || nsNames.includes(candidate.nsName)) continue;
+        nsNames.push(candidate.nsName);
+        const addresses = [...new Set(candidate.addressRecords.map(record => record.data).filter(isIpLiteral))];
+        if (addresses.length > 0) addresses.forEach(ip => addressed.push({ ip, nsName: candidate.nsName }));
+        else glueless.push({ ip: null, nsName: candidate.nsName });
+    }
+    return { nsNames, candidates: [...addressed, ...glueless] };
+}
+
+// ルートから委任をたどり、NXDOMAIN・NODATA・委任先の無応答を区別して返す。
+async function walkFromRoot(queryName, qType, ctx) {
+    const name = normalizeDnsName(queryName);
+    let zone = '.';
+    let candidates = shuffle(ctx.rootServers).map(ip => ({ ip, nsName: null }));
+    const referrals = [];
+
+    for (let depth = 0; depth <= MAX_REFERRAL_DEPTH; depth++) {
+        const base = () => ({ name, qType, zone, referrals, lastReferral: referrals.at(-1) || null });
+        const { response, error, server } = await queryCandidates(candidates, name, qType, ctx);
+        if (!response) return { ...base(), outcome: 'ERROR', error };
+        if (response.rcode === 'NXDOMAIN') return { ...base(), outcome: 'NXDOMAIN', server };
+
+        const answers = response.answers || [];
+        const matched = answers.filter(record => record.type === qType && normalizeDnsName(record.name) === name);
+        if (matched.length > 0) {
+            return {
+                ...base(),
+                outcome: 'ANSWER',
+                server,
+                records: matched.map(record => qType === 'NS' ? normalizeDnsName(record.data) : record.data)
+            };
+        }
+        const cname = answers.find(record => record.type === 'CNAME' && normalizeDnsName(record.name) === name);
+        if (cname) return { ...base(), outcome: 'CNAME', server, target: normalizeDnsName(cname.data) };
+        if ((response.flags & AUTHORITATIVE_ANSWER) !== 0) return { ...base(), outcome: 'NODATA', server };
+
+        const nsAuthorities = (response.authorities || []).filter(record => record.type === 'NS');
+        const delegatedZone = nsAuthorities.length > 0 ? normalizeDnsName(nsAuthorities[0].name) : '';
+        if (!delegatedZone || !isValidReferral(delegatedZone, zone, name)) {
+            return { ...base(), outcome: 'ERROR', error: 'UNEXPECTED_RESPONSE' };
+        }
+        const nsRecords = nsAuthorities.filter(record => normalizeDnsName(record.name) === delegatedZone);
+        const referral = buildReferralCandidates(nsRecords, response.additionals || [], delegatedZone, zone);
+        referrals.push({ zone: delegatedZone, parentZone: zone, nsNames: referral.nsNames });
+        candidates = referral.candidates;
+        zone = delegatedZone;
+    }
+    return { name, qType, zone, referrals, lastReferral: referrals.at(-1) || null, outcome: 'ERROR', error: 'MAX_DEPTH' };
+}
+
+async function collectReferences(target, ctx) {
+    const references = [];
+    const targetRegistrable = getRegistrableDomain(target);
+    references.push({ type: 'TARGET', owner: target, value: target });
+
+    const nsWalk = await walkFromRoot(target, 'NS', ctx);
+    const apexReferral = nsWalk.lastReferral;
+    const zone = {
+        apex: null,
+        parentZone: null,
+        parentNs: [],
+        childNs: [],
+        childStatus: null,
+        targetOutcome: nsWalk.outcome,
+        targetError: nsWalk.error || null
+    };
+
+    // 委任をたどれた最も深いゾーンが、入力した名前の属するゾーン。レジストリ側のゾーン (TLD など) は対象外。
+    if (apexReferral && targetRegistrable && isSubdomainOrEqual(apexReferral.zone, targetRegistrable)) {
+        zone.apex = apexReferral.zone;
+        zone.parentZone = apexReferral.parentZone;
+        zone.parentNs = apexReferral.nsNames;
+        apexReferral.nsNames.forEach(nsName => references.push({
+            type: 'NS_PARENT', owner: zone.apex, value: nsName
+        }));
+
+        let apexWalk = nsWalk;
+        if (nsWalk.name !== zone.apex) apexWalk = await walkFromRoot(zone.apex, 'NS', ctx);
+        zone.childStatus = apexWalk.outcome === 'ERROR' ? (apexWalk.error || 'ERROR') : apexWalk.outcome;
+        if (apexWalk.outcome === 'ANSWER') {
+            zone.childNs = apexWalk.records;
+            apexWalk.records.forEach(nsName => references.push({
+                type: 'NS_CHILD', owner: zone.apex, value: nsName
+            }));
+        }
+    }
+
+    const cnameStarts = [target];
+    if (zone.apex === target) cnameStarts.push(`www.${target}`);
+    for (const start of cnameStarts) {
+        let current = start;
+        let previousReference = null;
+        const visited = new Set([current]);
+        for (let i = 0; i <= MAX_CNAME_CHAIN; i++) {
+            if (ctx.signal?.aborted) break;
+            const result = await walkFromRoot(current, 'A', ctx);
+            if (previousReference) previousReference.targetOutcome = result.outcome === 'ERROR' ? (result.error || 'ERROR') : result.outcome;
+            if (result.outcome !== 'CNAME' || i === MAX_CNAME_CHAIN) break;
+            previousReference = { type: 'CNAME', owner: current, value: result.target, targetOutcome: null };
+            references.push(previousReference);
+            if (visited.has(result.target)) {
+                previousReference.targetOutcome = 'CNAME_LOOP';
+                break;
+            }
+            visited.add(result.target);
+            current = result.target;
+        }
+    }
+
+    return { zone, references, targetRegistrable };
+}
+
+async function probeRegistrableDomain(domain, ctx) {
+    const result = await walkFromRoot(domain, 'NS', ctx);
+    const delegatedHere = result.lastReferral?.zone === domain;
+    const dns = {
+        status: 'UNKNOWN',
+        zone: result.zone,
+        nameservers: delegatedHere ? result.lastReferral.nsNames : (result.outcome === 'ANSWER' ? result.records : []),
+        error: result.error || null
+    };
+    const interrupted = result.error === 'ABORTED' || result.error === 'QUERY_LIMIT_EXCEEDED';
+
+    if (delegatedHere) {
+        // 親から委任されているが、委任先が権威を持って応答しない状態は lame delegation。
+        if (interrupted) dns.status = 'UNKNOWN';
+        else if (result.outcome === 'ANSWER' || result.outcome === 'NODATA' || result.outcome === 'CNAME') dns.status = 'DELEGATED';
+        else dns.status = 'LAME';
+        if (result.outcome === 'NXDOMAIN') dns.error = 'NXDOMAIN';
+    } else if (result.outcome === 'NXDOMAIN') {
+        dns.status = 'NXDOMAIN';
+    } else if (result.outcome === 'ANSWER' || result.outcome === 'CNAME') {
+        dns.status = 'DELEGATED';
+    } else if (result.outcome === 'NODATA') {
+        dns.status = 'NOT_DELEGATED';
+    }
+    return dns;
+}
+
+const rdapResultCache = new Map();
+let rdapBootstrapCache = null;
+
+function setRdapCache(domain, value, ttlMs) {
+    if (rdapResultCache.size >= RDAP_CACHE_MAX_ENTRIES) {
+        rdapResultCache.delete(rdapResultCache.keys().next().value);
+    }
+    rdapResultCache.set(domain, { value, expiresAt: Date.now() + ttlMs });
+}
+
+function combineSignals(signals) {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    for (const signal of signals.filter(Boolean)) {
+        if (signal.aborted) {
+            controller.abort();
+            break;
+        }
+        signal.addEventListener('abort', abort, { once: true });
+    }
+    return controller.signal;
+}
+
+async function fetchJsonLimited(url, signal, fetchImpl) {
+    const timeoutSignal = AbortSignal.timeout(RDAP_TIMEOUT_MS);
+    const response = await fetchImpl(url, {
+        headers: { accept: 'application/rdap+json, application/json' },
+        // RDAP の問い合わせ先は IANA bootstrap の HTTPS URL に限定し、リダイレクト先へは接続しない。
+        redirect: 'manual',
+        signal: combineSignals([signal, timeoutSignal])
+    });
+    if (response.status !== 200) {
+        await response.body?.cancel?.().catch(() => {});
+        return { httpStatus: response.status };
+    }
+    const declaredLength = Number(response.headers?.get?.('content-length'));
+    if (declaredLength > RDAP_MAX_BYTES) {
+        await response.body?.cancel?.().catch(() => {});
+        throw new Error('RDAP response too large');
+    }
+    let text = '';
+    if (response.body?.getReader) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let size = 0;
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            size += value.byteLength;
+            if (size > RDAP_MAX_BYTES) {
+                await reader.cancel().catch(() => {});
+                throw new Error('RDAP response too large');
+            }
+            text += decoder.decode(value, { stream: true });
+        }
+        text += decoder.decode();
+    } else {
+        text = await response.text();
+        if (text.length > RDAP_MAX_BYTES) throw new Error('RDAP response too large');
+    }
+    return { httpStatus: 200, json: JSON.parse(text) };
+}
+
+async function getRdapBootstrap(signal, fetchImpl) {
+    if (rdapBootstrapCache && rdapBootstrapCache.expiresAt > Date.now()) return rdapBootstrapCache.services;
+    let services = null;
+    try {
+        const { httpStatus, json } = await fetchJsonLimited(RDAP_BOOTSTRAP_URL, signal, fetchImpl);
+        if (httpStatus === 200 && Array.isArray(json?.services)) {
+            services = new Map();
+            for (const [tlds, urls] of json.services) {
+                const httpsUrl = Array.isArray(urls) ? urls.find(url => typeof url === 'string' && url.startsWith('https://')) : null;
+                if (!httpsUrl || !Array.isArray(tlds)) continue;
+                tlds.forEach(tld => services.set(String(tld).toLowerCase(), httpsUrl));
+            }
+        }
+    } catch {
+        services = null;
+    }
+    if (signal?.aborted) return null;
+    rdapBootstrapCache = {
+        services,
+        expiresAt: Date.now() + (services ? RDAP_BOOTSTRAP_TTL_MS : RDAP_BOOTSTRAP_FAILURE_TTL_MS)
+    };
+    return services;
+}
+
+function parseRdapDomain(json) {
+    const statuses = Array.isArray(json?.status)
+        ? json.status.filter(value => typeof value === 'string').map(value => value.toLowerCase()).slice(0, 20)
+        : [];
+    const expirationEvent = Array.isArray(json?.events)
+        ? json.events.find(event => event?.eventAction === 'expiration' && typeof event.eventDate === 'string')
+        : null;
+    const expiration = expirationEvent && !Number.isNaN(Date.parse(expirationEvent.eventDate))
+        ? new Date(expirationEvent.eventDate).toISOString()
+        : null;
+    return { statuses, expiration };
+}
+
+async function lookupRdap(domain, { signal, fetchImpl = globalThis.fetch } = {}) {
+    const cached = rdapResultCache.get(domain);
+    if (cached && cached.expiresAt > Date.now()) return cached.value;
+    if (typeof fetchImpl !== 'function') return { status: 'UNSUPPORTED' };
+
+    const services = await getRdapBootstrap(signal, fetchImpl);
+    if (!services) return { status: 'ERROR', detail: 'BOOTSTRAP_UNAVAILABLE' };
+    const tld = domain.split('.').pop();
+    const baseUrl = services.get(tld);
+    if (!baseUrl) {
+        const value = { status: 'UNSUPPORTED' };
+        setRdapCache(domain, value, RDAP_RESULT_TTL_MS);
+        return value;
+    }
+
+    const url = new URL(`domain/${encodeURIComponent(domain)}`, baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`).href;
+    let value;
+    try {
+        const { httpStatus, json } = await fetchJsonLimited(url, signal, fetchImpl);
+        if (httpStatus === 404) value = { status: 'NOT_FOUND', url };
+        else if (httpStatus === 200) value = { status: 'FOUND', url, ...parseRdapDomain(json) };
+        else value = { status: 'ERROR', url, detail: `HTTP ${httpStatus}` };
+    } catch (error) {
+        value = { status: 'ERROR', url, detail: signal?.aborted ? 'ABORTED' : (error?.name === 'TimeoutError' ? 'TIMEOUT' : 'FETCH_FAILED') };
+    }
+    if (!signal?.aborted) setRdapCache(domain, value, value.status === 'ERROR' ? RDAP_ERROR_TTL_MS : RDAP_RESULT_TTL_MS);
+    return value;
+}
+
+function evaluateDomain(dns, rdap, now = Date.now()) {
+    let severity = 'ok';
+    const reasons = [];
+    const raise = (level, reason) => {
+        reasons.push(reason);
+        if (SEVERITY_ORDER.indexOf(level) > SEVERITY_ORDER.indexOf(severity)) severity = level;
+    };
+
+    if (dns.status === 'NXDOMAIN') {
+        if (rdap.status === 'FOUND') raise('warning', 'NXDOMAIN_BUT_REGISTERED');
+        else if (rdap.status === 'NOT_FOUND') raise('danger', 'NOT_REGISTERED');
+        else raise('danger', 'NXDOMAIN');
+    } else if (dns.status === 'NOT_DELEGATED') {
+        raise('warning', 'NOT_DELEGATED');
+    } else if (dns.status === 'LAME') {
+        raise('warning', 'LAME');
+    } else if (dns.status === 'UNKNOWN') {
+        raise('caution', 'DNS_UNKNOWN');
+    }
+
+    if (rdap.status === 'FOUND') {
+        const statuses = rdap.statuses || [];
+        if (statuses.includes('pending delete')) raise('warning', 'RDAP_PENDING_DELETE');
+        if (statuses.includes('redemption period')) raise('warning', 'RDAP_REDEMPTION_PERIOD');
+        if (statuses.some(status => status === 'client hold' || status === 'server hold')) raise('warning', 'RDAP_HOLD');
+        if (rdap.expiration) {
+            const remainingMs = Date.parse(rdap.expiration) - now;
+            if (remainingMs < 0) raise('warning', 'EXPIRED');
+            else if (remainingMs < EXPIRY_WARNING_DAYS * 24 * 60 * 60 * 1000) raise('warning', 'EXPIRING_SOON');
+        }
+    } else if (rdap.status === 'NOT_FOUND' && dns.status === 'DELEGATED') {
+        raise('caution', 'RDAP_NOT_FOUND_BUT_DELEGATED');
+    }
+    return { severity, reasons };
+}
+
+async function runWithConcurrency(items, limit, worker) {
+    const results = new Array(items.length);
+    let next = 0;
+    const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (next < items.length) {
+            const index = next++;
+            results[index] = await worker(items[index], index);
+        }
+    });
+    await Promise.all(runners);
+    return results;
+}
+
+async function checkDomain(target, dependencies = {}) {
+    const signal = dependencies.signal;
+    const ctx = createCheckContext(dependencies, signal);
+    const rdapEnabled = dependencies.rdapEnabled !== false;
+    const lookup = dependencies.lookupRdap || lookupRdap;
+    const now = dependencies.now ? dependencies.now() : Date.now();
+
+    const { zone, references, targetRegistrable } = await collectReferences(target, ctx);
+    references.forEach(reference => {
+        reference.registrableDomain = getRegistrableDomain(reference.value);
+    });
+
+    const registrableDomains = [...new Set(references.map(reference => reference.registrableDomain).filter(Boolean))];
+    const checkedDomains = registrableDomains.slice(0, MAX_REGISTRABLE_DOMAINS);
+    const skippedDomains = registrableDomains.slice(MAX_REGISTRABLE_DOMAINS);
+
+    const domains = await runWithConcurrency(checkedDomains, PROBE_CONCURRENCY, async domain => {
+        const dns = await probeRegistrableDomain(domain, ctx);
+        const rdap = rdapEnabled && !signal?.aborted
+            ? await lookup(domain, { signal, fetchImpl: dependencies.fetch })
+            : { status: rdapEnabled ? 'ERROR' : 'DISABLED', ...(rdapEnabled ? { detail: 'ABORTED' } : {}) };
+        const { severity, reasons } = evaluateDomain(dns, rdap, now);
+        return {
+            domain,
+            isTarget: domain === targetRegistrable,
+            referenceTypes: [...new Set(references.filter(reference => reference.registrableDomain === domain).map(reference => reference.type))],
+            severity,
+            reasons,
+            dns,
+            rdap
+        };
+    });
+
+    const severityRank = domain => SEVERITY_ORDER.indexOf(domain.severity);
+    domains.sort((a, b) => severityRank(b) - severityRank(a));
+    const overall = domains.reduce((worst, domain) =>
+        severityRank(domain) > SEVERITY_ORDER.indexOf(worst) ? domain.severity : worst, 'ok');
+
+    return {
+        success: true,
+        target,
+        targetRegistrable,
+        zone,
+        references,
+        domains,
+        skippedDomains,
+        severity: overall,
+        rdapEnabled,
+        incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0,
+        queryLimitExceeded: ctx.queryBudget.exhausted === true,
+        aborted: signal?.aborted === true,
+        checkedAt: new Date(now).toISOString()
+    };
+}
+
+const activeChecksByClient = new Map();
+const recentRequestsByClient = new Map();
+let activeCheckCount = 0;
+
+function pruneRateLimitEntries(now) {
+    for (const [client, timestamps] of recentRequestsByClient) {
+        const recent = timestamps.filter(timestamp => now - timestamp < RATE_LIMIT_WINDOW_MS);
+        if (recent.length > 0) recentRequestsByClient.set(client, recent);
+        else recentRequestsByClient.delete(client);
+    }
+}
+setInterval(() => pruneRateLimitEntries(Date.now()), RATE_LIMIT_WINDOW_MS).unref();
+
+function acquireCheckSlot(req, res) {
+    const client = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const recent = (recentRequestsByClient.get(client) || []).filter(timestamp => now - timestamp < RATE_LIMIT_WINDOW_MS);
+
+    if (recent.length >= RATE_LIMIT_MAX_REQUESTS_PER_CLIENT) {
+        res.set('Retry-After', String(Math.ceil((RATE_LIMIT_WINDOW_MS - (now - recent[0])) / 1000)));
+        res.status(429).json({ success: false, error: 'RATE_LIMITED' });
+        return null;
+    }
+    if (activeCheckCount >= MAX_CONCURRENT_CHECKS || (activeChecksByClient.get(client) || 0) >= MAX_CONCURRENT_CHECKS_PER_CLIENT) {
+        res.set('Retry-After', '10');
+        res.status(503).json({ success: false, error: 'BUSY' });
+        return null;
+    }
+
+    recent.push(now);
+    recentRequestsByClient.set(client, recent);
+    activeCheckCount++;
+    activeChecksByClient.set(client, (activeChecksByClient.get(client) || 0) + 1);
+
+    let released = false;
+    return () => {
+        if (released) return;
+        released = true;
+        activeCheckCount--;
+        const remaining = (activeChecksByClient.get(client) || 1) - 1;
+        if (remaining > 0) activeChecksByClient.set(client, remaining);
+        else activeChecksByClient.delete(client);
+    };
+}
+
+async function handleCheck(req, res, dependencies) {
+    const domain = typeof req.body?.domain === 'string' ? normalizeUserDomain(req.body.domain) : '';
+    if (!domain) return res.status(400).json({ success: false, error: 'INVALID_DOMAIN' });
+
+    const release = acquireCheckSlot(req, res);
+    if (!release) return;
+
+    const abortController = new AbortController();
+    const abortOnClose = () => {
+        if (!res.writableEnded) abortController.abort();
+    };
+    res.once('close', abortOnClose);
+    const timer = setTimeout(() => abortController.abort(), dependencies.checkTimeoutMs ?? CHECK_TIMEOUT_MS);
+
+    try {
+        const result = await checkDomain(domain, { ...dependencies, signal: abortController.signal });
+        if (!res.destroyed) res.json(result);
+    } catch (error) {
+        console.error(`[check] ${domain}:`, error);
+        if (!res.destroyed && !res.headersSent) res.status(500).json({ success: false, error: 'INTERNAL_ERROR' });
+    } finally {
+        clearTimeout(timer);
+        res.off('close', abortOnClose);
+        release();
+    }
+}
+
+function createApp(dependencies = {}) {
+    const app = express();
+    app.disable('x-powered-by');
+    // nginx 等のローカルリバースプロキシ経由の X-Forwarded-For のみ信頼する。
+    app.set('trust proxy', 'loopback');
+    app.use((req, res, next) => {
+        res.set({
+            'Content-Security-Policy': CONTENT_SECURITY_POLICY,
+            'X-Content-Type-Options': 'nosniff',
+            'X-Frame-Options': 'DENY',
+            'Referrer-Policy': 'no-referrer',
+            'Cross-Origin-Opener-Policy': 'same-origin',
+            'Cross-Origin-Resource-Policy': 'same-origin'
+        });
+        next();
+    });
+    app.use(express.json({ limit: '1kb' }));
+    app.get(['/', '/en', '/en/'], (req, res) => {
+        const html = req.path.startsWith('/en')
+            ? indexHtml.replace('<html lang="ja">', '<html lang="en">')
+                .replace('<title>ドメイン失効参照チェッカー</title>', '<title>Dangling Domain Checker</title>')
+            : indexHtml;
+        res.type('html').send(html);
+    });
+    app.post('/api/check', (req, res) => handleCheck(req, res, dependencies));
+
+    // 不正な JSON 等でスタックトレースを含む既定のエラーページを返さない。
+    app.use((error, req, res, next) => {
+        if (res.headersSent) return next(error);
+        const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 500 ? error.status : 500;
+        if (status === 500) console.error('[http]', error);
+        res.status(status).json({ success: false, error: status === 500 ? 'INTERNAL_ERROR' : 'BAD_REQUEST' });
+    });
+    return app;
+}
+
+function startServer() {
+    const host = process.env.HOST || '127.0.0.1';
+    const port = Number(process.env.PORT) || 3005;
+    const rdapEnabled = process.env.RDAP_DISABLED !== '1';
+    const app = createApp({ rdapEnabled });
+    const server = app.listen(port, host, () => console.log(`Server running on http://${host}:${port}`));
+    server.timeout = 120000;
+    return server;
+}
+
+export {
+    checkDomain,
+    collectReferences,
+    createApp,
+    evaluateDomain,
+    getRegistrableDomain,
+    lookupRdap,
+    normalizeUserDomain,
+    parseRdapDomain,
+    probeRegistrableDomain,
+    startServer,
+    walkFromRoot
+};

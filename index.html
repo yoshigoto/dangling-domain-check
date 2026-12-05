@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>ドメイン失効参照チェッカー</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            margin: 0;
+            padding: 20px;
+            background: #f4f6f9;
+            color: #333;
+            text-autospace: normal;
+        }
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            background: white;
+            padding: 25px;
+            border-radius: 12px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.05);
+        }
+        .page-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 16px;
+        }
+        .language-switch {
+            color: #007bff;
+            text-decoration: none;
+            font-size: 14px;
+        }
+        .language-switch:hover { text-decoration: underline; }
+        .lead { color: #555; line-height: 1.7; margin-top: 0; }
+        .input-form-container {
+            display: flex;
+            align-items: flex-end;
+            gap: 16px;
+            margin-bottom: 20px;
+            flex-wrap: wrap;
+        }
+        .input-group { flex: 1 1 560px; min-width: 260px; }
+        label { display: block; margin-bottom: 8px; color: #34495e; font-weight: bold; }
+        input[type="text"] {
+            width: 100%;
+            padding: 10px;
+            border: 1px solid #ccc;
+            border-radius: 6px;
+            box-sizing: border-box;
+            font-size: 14px;
+        }
+        input[type="text"]:focus { border-color: #3498db; outline: none; }
+        button.btn-main {
+            padding: 11px 24px;
+            background: #007bff;
+            color: white;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 14px;
+        }
+        button.btn-main:disabled { background: #8fb8e8; cursor: wait; }
+        .summary {
+            border-radius: 8px;
+            padding: 14px 18px;
+            margin-bottom: 20px;
+            border-left: 6px solid;
+            line-height: 1.7;
+        }
+        .summary.danger { background: #fdecea; border-color: #c0392b; }
+        .summary.warning { background: #fff4e0; border-color: #e67e22; }
+        .summary.caution { background: #fffbe6; border-color: #d4ac0d; }
+        .summary.ok { background: #eafaf1; border-color: #27ae60; }
+        .summary.error { background: #f2f3f4; border-color: #7f8c8d; }
+        .summary-title { font-weight: bold; font-size: 16px; }
+        .badge {
+            display: inline-block;
+            min-width: 3em;
+            text-align: center;
+            padding: 2px 8px;
+            border-radius: 10px;
+            color: white;
+            font-size: 12px;
+            font-weight: bold;
+            white-space: nowrap;
+        }
+        .badge.danger { background: #c0392b; }
+        .badge.warning { background: #e67e22; }
+        .badge.caution { background: #b7950b; }
+        .badge.ok { background: #27ae60; }
+        h3 { color: #2c3e50; margin-top: 28px; }
+        .table-wrapper { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; font-size: 14px; }
+        th, td { border-bottom: 1px solid #e5e8eb; padding: 8px 10px; text-align: left; vertical-align: top; }
+        th { background: #f8f9fa; color: #34495e; white-space: nowrap; }
+        td.mono, span.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
+        td.nowrap { white-space: nowrap; }
+        ul.compact { margin: 0; padding-left: 1.2em; }
+        .advice { margin-top: 6px; color: #7b241c; }
+        .muted { color: #777; font-size: 13px; }
+        .notes { color: #555; font-size: 13px; line-height: 1.7; }
+        .site-footer { text-align: center; color: #888; font-size: 13px; margin-top: 24px; line-height: 1.7; }
+        .site-footer a { color: #888; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <header class="page-header">
+        <h2 id="page-title">🪝 ドメイン失効参照チェッカー</h2>
+        <a id="language-switch" class="language-switch" href="/en/">English</a>
+    </header>
+    <p id="lead" class="lead">NS や CNAME が参照している先のドメインが、失効して第三者に登録できる状態になっていないかを調べます。参照先のドメインを第三者が取得すると、名前解決の結果を乗っ取られるおそれがあります (ドロップキャッチ)。</p>
+
+    <form id="check-form" class="input-form-container">
+        <div class="input-group">
+            <label id="domain-label" for="domain">調査するドメイン名</label>
+            <input type="text" id="domain" placeholder="example.jp" autofocus>
+        </div>
+        <button id="start-btn" class="btn-main" type="submit">調査スタート</button>
+    </form>
+
+    <div id="result-container">
+        <div id="initial-prompt" class="muted" style="text-align: center; padding-top: 30px;">ドメイン名を入力して調査をスタートしてください。</div>
+    </div>
+
+    <h3 id="about-title">判定のしかた</h3>
+    <ul id="about-list" class="notes">
+        <li>入力した名前の属するゾーンの NS (親ゾーン側の委任情報と子ゾーン側の NS)、入力した名前と www の CNAME を集めます。</li>
+        <li>参照先の名前から、Public Suffix List で登録単位のドメイン (例: ns1.old-example.co.jp → old-example.co.jp) を求め、ルートから委任をたどって状態を確認します。</li>
+        <li>RDAP に対応しているレジストリでは、登録状態と有効期限も確認します。RDAP がない TLD (.jp など) は DNS の結果だけで判定します。</li>
+        <li>NXDOMAIN でも、登録の停止 (hold) などで DNS から除かれているだけの場合があります。判定は「可能性」を示すもので、登録できるかどうかはレジストラで確認してください。</li>
+    </ul>
+</div>
+
+<footer class="site-footer">
+    © 2026 <a href="https://x.com/goto_ipv6" target="_blank" rel="noopener noreferrer">Y.Goto</a><br>
+    <span id="footer-note">本ツールは検証・評価目的で提供されています。</span>
+</footer>
+
+<script>
+const isEnglish = document.documentElement?.lang === 'en';
+const domainInput = document.getElementById('domain');
+const startButton = document.getElementById('start-btn');
+const resultContainer = document.getElementById('result-container');
+const STORAGE_KEY = 'dangling-domain-check-domain';
+
+const MESSAGES = {
+    ja: {
+        severity: { danger: '危険', warning: '警告', caution: '注意', ok: '正常' },
+        summary: {
+            danger: '第三者が登録できる可能性があるドメインを参照しています。',
+            warning: '失効や設定不備のおそれがあるドメインを参照しています。',
+            caution: '一部のドメインの状態を確認できませんでした。',
+            ok: '参照先のドメインに問題は見つかりませんでした。'
+        },
+        target: '調査対象',
+        zoneApex: 'ゾーン',
+        zoneApexUnknown: '(特定できず)',
+        domainsTitle: '参照先のドメイン',
+        referencesTitle: '参照の一覧',
+        col: {
+            severity: '判定', domain: '登録単位のドメイン', referencedBy: '参照の種類', dns: 'DNS', rdap: 'RDAP',
+            detail: '説明', type: '種類', owner: '参照元の名前', value: '参照先', registrable: '登録単位', targetState: '参照先の状態'
+        },
+        refType: { TARGET: '入力した名前', NS_PARENT: 'NS (親ゾーン側)', NS_CHILD: 'NS (子ゾーン側)', CNAME: 'CNAME' },
+        dnsStatus: {
+            DELEGATED: '委任あり', NXDOMAIN: '存在しない (NXDOMAIN)', NOT_DELEGATED: '委任なし',
+            LAME: '委任先が応答しない', UNKNOWN: '確認できず'
+        },
+        rdapStatus: { FOUND: '登録あり', NOT_FOUND: '登録なし', UNSUPPORTED: 'RDAP 未対応', ERROR: '取得失敗', DISABLED: '無効' },
+        expiration: '有効期限',
+        selfDomain: '入力したドメイン',
+        nameservers: 'NS',
+        reasons: {
+            NOT_REGISTERED: 'DNS では存在せず (NXDOMAIN)、RDAP でも登録が見つかりません。第三者が登録できる可能性が高い状態です。',
+            NXDOMAIN: 'レジストリの権威サーバーが NXDOMAIN を返しました。RDAP で確認できないため断定はできませんが、第三者が登録できる可能性があります。',
+            NXDOMAIN_BUT_REGISTERED: 'RDAP では登録されていますが、DNS には存在しません (NXDOMAIN)。登録の停止 (hold) や失効手続き中の可能性があります。',
+            NOT_DELEGATED: '名前は存在しますが、NS による委任がありません。',
+            LAME: '親ゾーンから委任されていますが、委任先の権威サーバーが応答しません (lame delegation)。',
+            DNS_UNKNOWN: 'DNS の問い合わせに失敗したため、状態を確認できませんでした。',
+            RDAP_PENDING_DELETE: 'RDAP の状態が pending delete (削除待ち) です。まもなく第三者が登録できるようになります。',
+            RDAP_REDEMPTION_PERIOD: 'RDAP の状態が redemption period (失効後の回復期間) です。',
+            RDAP_HOLD: 'RDAP の状態が hold で、DNS から除かれています。',
+            EXPIRED: 'RDAP の有効期限を過ぎています。',
+            EXPIRING_SOON: 'RDAP の有効期限まで 30 日未満です。',
+            RDAP_NOT_FOUND_BUT_DELEGATED: 'DNS では委任されていますが、RDAP では登録が見つかりません。'
+        },
+        advice: {
+            NS_PARENT: '親ゾーンの NS (委任情報) からこのドメインのネームサーバーを外してください。レジストラまたは DNS 管理サービスの管理画面で変更します。',
+            NS_CHILD: 'ゾーンの NS レコードからこのドメインのネームサーバーを外してください。',
+            CNAME: 'CNAME レコードを削除するか、参照先を変更してください。',
+            TARGET: '入力したドメインの登録状態を確認し、必要なら更新してください。',
+            RECLAIM: 'すぐに外せない場合は、参照先のドメインを自分で登録 (再取得) することも検討してください。',
+            RENEW_TARGET: '入力したドメインの有効期限を確認し、更新してください。',
+            RENEW_REFERENCE: '参照先ドメインの管理者 (DNS 事業者など) に更新の予定を確認してください。更新されない場合は、失効する前に参照を外してください。'
+        },
+        targetOutcome: {
+            ANSWER: '存在する', NXDOMAIN: '存在しない (NXDOMAIN)', NODATA: 'A レコードなし', CNAME: 'CNAME', CNAME_LOOP: 'CNAME がループ'
+        },
+        targetOutcomeUnknown: '確認できず',
+        notes: {
+            incomplete: '検査を途中で打ち切ったため、結果は不完全です。',
+            queryLimit: 'DNS メッセージ送信数の上限に達しました。',
+            aborted: '制限時間内に完了しませんでした。',
+            skipped: '調べるドメイン数の上限を超えたため、次のドメインは調べていません: ',
+            childStatus: (apex, status) => `${apex} の権威サーバーから NS を取得できませんでした (${status})。`,
+            rdapDisabled: 'このサーバーでは RDAP の確認を無効にしています。'
+        },
+        errors: {
+            INVALID_DOMAIN: 'ドメイン名を正しく入力してください。',
+            RATE_LIMITED: 'リクエストが多すぎます。しばらく待ってから再度お試しください。',
+            BUSY: 'サーバーが混み合っています。しばらく待ってから再度お試しください。',
+            BAD_REQUEST: '不正なリクエストです。',
+            INTERNAL_ERROR: '内部エラーが発生しました。',
+            NETWORK: 'サーバーと通信できませんでした。'
+        },
+        checking: '調査中です。参照先が多い場合は 1 分ほどかかります…',
+        noDomains: '調べる対象のドメインはありませんでした。'
+    },
+    en: {
+        severity: { danger: 'Danger', warning: 'Warning', caution: 'Caution', ok: 'OK' },
+        summary: {
+            danger: 'The name references a domain that may be available for anyone to register.',
+            warning: 'The name references a domain that may be expiring or misconfigured.',
+            caution: 'The status of some domains could not be determined.',
+            ok: 'No problems were found in the referenced domains.'
+        },
+        target: 'Target',
+        zoneApex: 'Zone',
+        zoneApexUnknown: '(not identified)',
+        domainsTitle: 'Referenced domains',
+        referencesTitle: 'References',
+        col: {
+            severity: 'Result', domain: 'Registrable domain', referencedBy: 'Referenced by', dns: 'DNS', rdap: 'RDAP',
+            detail: 'Details', type: 'Type', owner: 'Owner name', value: 'Target', registrable: 'Registrable domain', targetState: 'Target status'
+        },
+        refType: { TARGET: 'Input name', NS_PARENT: 'NS (parent side)', NS_CHILD: 'NS (child side)', CNAME: 'CNAME' },
+        dnsStatus: {
+            DELEGATED: 'Delegated', NXDOMAIN: 'Does not exist (NXDOMAIN)', NOT_DELEGATED: 'Not delegated',
+            LAME: 'Delegated servers do not respond', UNKNOWN: 'Unknown'
+        },
+        rdapStatus: { FOUND: 'Registered', NOT_FOUND: 'Not found', UNSUPPORTED: 'No RDAP service', ERROR: 'Lookup failed', DISABLED: 'Disabled' },
+        expiration: 'Expires',
+        selfDomain: 'Input domain',
+        nameservers: 'NS',
+        reasons: {
+            NOT_REGISTERED: 'The domain does not exist in DNS (NXDOMAIN) and RDAP has no registration. It is likely available for anyone to register.',
+            NXDOMAIN: 'The registry name servers returned NXDOMAIN. RDAP could not confirm it, but the domain may be available for anyone to register.',
+            NXDOMAIN_BUT_REGISTERED: 'RDAP shows a registration, but the domain does not exist in DNS (NXDOMAIN). It may be on hold or in the deletion process.',
+            NOT_DELEGATED: 'The name exists but is not delegated with NS records.',
+            LAME: 'The parent zone delegates the domain, but the delegated name servers do not respond (lame delegation).',
+            DNS_UNKNOWN: 'DNS queries failed, so the status could not be determined.',
+            RDAP_PENDING_DELETE: 'The RDAP status is pending delete. Anyone may be able to register it soon.',
+            RDAP_REDEMPTION_PERIOD: 'The RDAP status is redemption period.',
+            RDAP_HOLD: 'The RDAP status is hold, and the domain is removed from DNS.',
+            EXPIRED: 'The RDAP expiration date has passed.',
+            EXPIRING_SOON: 'The RDAP expiration date is less than 30 days away.',
+            RDAP_NOT_FOUND_BUT_DELEGATED: 'The domain is delegated in DNS, but RDAP has no registration.'
+        },
+        advice: {
+            NS_PARENT: 'Remove the name servers in this domain from the parent zone NS (delegation), using your registrar or DNS provider control panel.',
+            NS_CHILD: 'Remove the name servers in this domain from the zone NS records.',
+            CNAME: 'Delete the CNAME record or change its target.',
+            TARGET: 'Check the registration of the input domain and renew it if necessary.',
+            RECLAIM: 'If you cannot remove the reference soon, consider registering the referenced domain yourself.',
+            RENEW_TARGET: 'Check the expiration date of the input domain and renew it.',
+            RENEW_REFERENCE: 'Ask the administrator of the referenced domain (such as your DNS provider) whether it will be renewed. If it will not, remove the reference before it expires.'
+        },
+        targetOutcome: {
+            ANSWER: 'Exists', NXDOMAIN: 'Does not exist (NXDOMAIN)', NODATA: 'No A record', CNAME: 'CNAME', CNAME_LOOP: 'CNAME loop'
+        },
+        targetOutcomeUnknown: 'Unknown',
+        notes: {
+            incomplete: 'The check was stopped before completion. The results are incomplete.',
+            queryLimit: 'The DNS message limit was reached.',
+            aborted: 'The check did not finish within the time limit.',
+            skipped: 'The domain limit was exceeded, so these domains were not checked: ',
+            childStatus: (apex, status) => `Could not get NS records from the name servers of ${apex} (${status}).`,
+            rdapDisabled: 'RDAP lookups are disabled on this server.'
+        },
+        errors: {
+            INVALID_DOMAIN: 'Enter a valid domain name.',
+            RATE_LIMITED: 'Too many requests. Please wait and try again.',
+            BUSY: 'The server is busy. Please wait and try again.',
+            BAD_REQUEST: 'Bad request.',
+            INTERNAL_ERROR: 'An internal error occurred.',
+            NETWORK: 'Could not connect to the server.'
+        },
+        checking: 'Checking. This can take about a minute when there are many references...',
+        noDomains: 'No domains to check were found.'
+    }
+};
+const t = isEnglish ? MESSAGES.en : MESSAGES.ja;
+
+if (isEnglish) {
+    document.title = 'Dangling Domain Checker';
+    const englishLabels = {
+        'page-title': '🪝 Dangling Domain Checker',
+        'lead': 'Checks whether the domains referenced by NS and CNAME records have expired and can be registered by anyone. If a third party registers a referenced domain, they may take over name resolution (drop-catching).',
+        'domain-label': 'Domain name to check',
+        'start-btn': 'Start check',
+        'initial-prompt': 'Enter a domain name and start the check.',
+        'about-title': 'How it works',
+        'footer-note': 'This tool is provided for testing and evaluation purposes.'
+    };
+    Object.entries(englishLabels).forEach(([id, value]) => {
+        const element = document.getElementById(id);
+        if (element) element.textContent = value;
+    });
+    const aboutItems = [
+        'Collects the NS records of the zone that contains the input name (the parent-side delegation and the child-side NS) and the CNAME records of the input name and its www name.',
+        'Finds the registrable domain of each referenced name using the Public Suffix List (for example, ns1.old-example.co.jp → old-example.co.jp), and checks its status by following delegations from the root.',
+        'For registries with RDAP, also checks the registration status and expiration date. TLDs without RDAP (such as .jp) are judged by DNS results only.',
+        'NXDOMAIN can also mean that the domain is registered but removed from DNS, for example because it is on hold. The results show possibilities; check with a registrar whether a domain can actually be registered.'
+    ];
+    document.getElementById('about-list').replaceChildren(...aboutItems.map(text => el('li', {}, text)));
+}
+
+function el(tag, attributes = {}, ...children) {
+    const element = document.createElement(tag);
+    Object.entries(attributes).forEach(([key, value]) => {
+        if (key === 'className') element.className = value;
+        else element.setAttribute(key, value);
+    });
+    children.flat().forEach(child => {
+        if (child === null || child === undefined || child === false) return;
+        element.append(child instanceof Node ? child : String(child));
+    });
+    return element;
+}
+
+function badge(severity) {
+    return el('span', { className: `badge ${severity}` }, t.severity[severity] || severity);
+}
+
+function normalizeUserDomain(value) {
+    const raw = String(value || '').trim();
+    if (!raw) return '';
+    let hostname;
+    try {
+        hostname = new URL(raw.includes('://') ? raw : `https://${raw}`).hostname;
+    } catch (e) {
+        hostname = raw.replace(/^https?:\/\//i, '').replace(/\/$/, '');
+    }
+    hostname = hostname.replace(/\.$/, '').toLowerCase();
+    if (!hostname || hostname === 'localhost' || hostname.length > 253) return '';
+    if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(hostname)) return '';
+    return hostname;
+}
+
+function formatDate(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? '' : date.toISOString().slice(0, 10);
+}
+
+function renderSummary(result) {
+    const summary = el('div', { className: `summary ${result.severity}` },
+        el('div', { className: 'summary-title' }, badge(result.severity), ' ', t.summary[result.severity]),
+        el('div', {}, `${t.target}: `, el('span', { className: 'mono' }, result.target),
+            ` / ${t.zoneApex}: `, el('span', { className: 'mono' }, result.zone?.apex || t.zoneApexUnknown))
+    );
+    const notes = [];
+    if (result.zone?.apex && result.zone.childStatus && result.zone.childStatus !== 'ANSWER') {
+        notes.push(t.notes.childStatus(result.zone.apex, result.zone.childStatus));
+    }
+    if (result.incomplete) notes.push(t.notes.incomplete);
+    if (result.queryLimitExceeded) notes.push(t.notes.queryLimit);
+    if (result.aborted) notes.push(t.notes.aborted);
+    if (result.skippedDomains?.length) notes.push(t.notes.skipped + result.skippedDomains.join(', '));
+    if (result.rdapEnabled === false) notes.push(t.notes.rdapDisabled);
+    if (notes.length) summary.append(el('ul', { className: 'compact notes' }, notes.map(note => el('li', {}, note))));
+    return summary;
+}
+
+// 参照先が使えない (使えなくなる) 状態なら参照を外す対処を、期限が近いだけなら更新の確認を示す。
+const BROKEN_REASONS = [
+    'NOT_REGISTERED', 'NXDOMAIN', 'NXDOMAIN_BUT_REGISTERED', 'NOT_DELEGATED', 'LAME',
+    'RDAP_PENDING_DELETE', 'RDAP_REDEMPTION_PERIOD', 'RDAP_HOLD'
+];
+function getAdvice(domain) {
+    if (domain.severity !== 'danger' && domain.severity !== 'warning') return [];
+    if (domain.reasons.some(reason => BROKEN_REASONS.includes(reason))) {
+        const advice = domain.referenceTypes.map(type => t.advice[type]).filter(Boolean);
+        if (domain.severity === 'danger' && domain.referenceTypes.some(type => type !== 'TARGET')) advice.push(t.advice.RECLAIM);
+        return advice;
+    }
+    return [domain.isTarget ? t.advice.RENEW_TARGET : t.advice.RENEW_REFERENCE];
+}
+
+function renderDomains(result) {
+    if (!result.domains.length) return el('p', { className: 'muted' }, t.noDomains);
+    const rows = result.domains.map(domain => {
+        const dnsCell = el('td', {}, t.dnsStatus[domain.dns.status] || domain.dns.status);
+        if (domain.dns.nameservers?.length) {
+            dnsCell.append(el('div', { className: 'muted' }, `${t.nameservers}: `,
+                el('span', { className: 'mono' }, domain.dns.nameservers.join(', '))));
+        }
+        const rdapCell = el('td', { className: 'nowrap' }, t.rdapStatus[domain.rdap.status] || domain.rdap.status);
+        if (domain.rdap.expiration) rdapCell.append(el('div', { className: 'muted' }, `${t.expiration}: ${formatDate(domain.rdap.expiration)}`));
+        if (domain.rdap.statuses?.length) rdapCell.append(el('div', { className: 'muted mono' }, domain.rdap.statuses.join(', ')));
+
+        const detailCell = el('td', {}, domain.reasons.length
+            ? el('ul', { className: 'compact' }, domain.reasons.map(reason => el('li', {}, t.reasons[reason] || reason)))
+            : '');
+        const advice = getAdvice(domain);
+        if (advice.length) detailCell.append(el('div', { className: 'advice' }, advice.join(' ')));
+
+        return el('tr', {},
+            el('td', {}, badge(domain.severity)),
+            el('td', { className: 'mono' }, domain.domain,
+                domain.isTarget ? el('div', { className: 'muted' }, `(${t.selfDomain})`) : null),
+            el('td', { className: 'nowrap' }, domain.referenceTypes.map(type => el('div', {}, t.refType[type] || type))),
+            dnsCell,
+            rdapCell,
+            detailCell
+        );
+    });
+    return el('div', { className: 'table-wrapper' }, el('table', {},
+        el('thead', {}, el('tr', {}, ['severity', 'domain', 'referencedBy', 'dns', 'rdap', 'detail'].map(key => el('th', {}, t.col[key])))),
+        el('tbody', {}, rows)
+    ));
+}
+
+function renderReferences(result) {
+    const rows = result.references.filter(reference => reference.type !== 'TARGET').map(reference => el('tr', {},
+        el('td', {}, t.refType[reference.type] || reference.type),
+        el('td', { className: 'mono' }, reference.owner),
+        el('td', { className: 'mono' }, reference.value),
+        el('td', { className: 'mono' }, reference.registrableDomain || '-'),
+        el('td', {}, reference.type === 'CNAME'
+            ? (t.targetOutcome[reference.targetOutcome] || t.targetOutcomeUnknown)
+            : '')
+    ));
+    if (!rows.length) return el('p', { className: 'muted' }, '-');
+    return el('div', { className: 'table-wrapper' }, el('table', {},
+        el('thead', {}, el('tr', {}, ['type', 'owner', 'value', 'registrable', 'targetState'].map(key => el('th', {}, t.col[key])))),
+        el('tbody', {}, rows)
+    ));
+}
+
+function renderError(code) {
+    resultContainer.replaceChildren(el('div', { className: 'summary error' }, t.errors[code] || t.errors.INTERNAL_ERROR));
+}
+
+async function startCheck() {
+    const domain = normalizeUserDomain(domainInput.value);
+    if (!domain) {
+        renderError('INVALID_DOMAIN');
+        return;
+    }
+    domainInput.value = domain;
+    try {
+        localStorage.setItem(STORAGE_KEY, domain);
+    } catch (e) {
+        // ストレージが使えない環境では保存しない。
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.set('domain', domain);
+    window.history.replaceState(null, '', url);
+
+    startButton.disabled = true;
+    resultContainer.replaceChildren(el('p', { className: 'muted' }, t.checking));
+    try {
+        const response = await fetch('/api/check', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ domain })
+        });
+        const result = await response.json().catch(() => ({ success: false, error: 'INTERNAL_ERROR' }));
+        if (!response.ok || !result.success) {
+            renderError(result.error);
+            return;
+        }
+        resultContainer.replaceChildren(
+            renderSummary(result),
+            el('h3', {}, t.domainsTitle),
+            renderDomains(result),
+            el('h3', {}, t.referencesTitle),
+            renderReferences(result)
+        );
+    } catch (e) {
+        renderError('NETWORK');
+    } finally {
+        startButton.disabled = false;
+    }
+}
+
+const languageSwitch = document.getElementById('language-switch');
+languageSwitch.textContent = isEnglish ? '日本語' : 'English';
+languageSwitch.addEventListener('click', event => {
+    event.preventDefault();
+    const currentPath = window.location.pathname;
+    const targetPath = isEnglish
+        ? currentPath.replace(/en\/?$/, '') || '/'
+        : `${currentPath.endsWith('/') ? currentPath : `${currentPath}/`}en/`;
+    const targetUrl = new URL(targetPath, window.location.origin);
+    const domain = normalizeUserDomain(domainInput.value);
+    if (domain) targetUrl.searchParams.set('domain', domain);
+    window.location.href = targetUrl.href;
+});
+
+// CSP で inline イベントハンドラを禁止しているため、スクリプト側で登録する。
+document.getElementById('check-form').addEventListener('submit', event => {
+    event.preventDefault();
+    startCheck();
+});
+
+const urlParams = new URLSearchParams(window.location.search);
+if (urlParams.has('domain')) {
+    const initialDomain = normalizeUserDomain(urlParams.get('domain'));
+    if (initialDomain) {
+        domainInput.value = initialDomain;
+        startCheck();
+    }
+} else {
+    try {
+        const savedDomain = normalizeUserDomain(localStorage.getItem(STORAGE_KEY) || '');
+        if (savedDomain) domainInput.value = savedDomain;
+    } catch (e) {
+        // ストレージが使えない環境では復元しない。
+    }
+}
+</script>
+</body>
+</html>

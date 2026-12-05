@@ -1,0 +1,32 @@
+#!/bin/sh
+
+# PROVIDE: dangling_domain_check
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="dangling_domain_check"
+rcvar="dangling_domain_check_enable"
+
+load_rc_config "$name"
+
+: ${dangling_domain_check_enable:="NO"}
+: ${dangling_domain_check_chdir:="/usr/local/www/dangling-domain-check"}
+: ${dangling_domain_check_node:="/usr/local/bin/node"}
+: ${dangling_domain_check_script:="server.js"}
+: ${dangling_domain_check_pidfile:="/var/run/${name}.pid"}
+: ${dangling_domain_check_log:="/var/log/${name}.log"}
+
+user_name="www"
+pidfile="${dangling_domain_check_pidfile}"
+logfile="${dangling_domain_check_log}"
+command="/usr/sbin/daemon"
+command_args="-f -p ${pidfile} -u ${user_name} -o ${logfile} ${dangling_domain_check_node} ${dangling_domain_check_script}"
+stop_cmd="${name}_stop"
+
+dangling_domain_check_stop() {
+	test -e ${pidfile} && kill "$(cat ${pidfile})"
+}
+
+run_rc_command "$1"

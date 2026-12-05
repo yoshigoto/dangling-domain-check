@@ -1,0 +1,196 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { checkDomain, getRegistrableDomain } from '../dangling-domain-check.js';
+import { buildWorld } from './fake-dns.js';
+
+const NOW = Date.parse('2026-12-01T00:00:00Z');
+const DAY = 24 * 60 * 60 * 1000;
+
+const exampleZone = (records = []) => ({
+    name: 'example.com',
+    ip: '198.51.100.10',
+    records: [
+        { type: 'A', name: 'example.com', data: '192.0.2.1' },
+        ...records
+    ]
+});
+const dnsHostZone = {
+    name: 'dns-host.net',
+    ip: '203.0.113.53',
+    records: [
+        { type: 'NS', name: 'dns-host.net', data: 'ns.dns-host.net' },
+        { type: 'A', name: 'ns.dns-host.net', data: '203.0.113.53' },
+        { type: 'A', name: 'cdn.dns-host.net', data: '192.0.2.80' }
+    ]
+};
+const dnsHostDelegation = { 'dns-host.net': [{ ns: 'ns.dns-host.net', ip: '203.0.113.53' }] };
+
+function healthyWorld({ exampleNs = ['ns1.dns-host.net'], wwwTarget = 'cdn.dns-host.net', comDelegations = {}, netDelegations = {}, extraZones = [] } = {}) {
+    return buildWorld({
+        comDelegations: { 'example.com': exampleNs.map(ns => ({ ns })), ...comDelegations },
+        netDelegations: { ...dnsHostDelegation, ...netDelegations },
+        extraZones: [
+            exampleZone([
+                ...exampleNs.map(ns => ({ type: 'NS', name: 'example.com', data: ns })),
+                { type: 'CNAME', name: 'www.example.com', data: wwwTarget }
+            ]),
+            dnsHostZone,
+            ...extraZones
+        ],
+        nameserverAddresses: { 'ns1.dns-host.net': ['198.51.100.10'] }
+    });
+}
+
+function byDomain(result) {
+    return Object.fromEntries(result.domains.map(domain => [domain.domain, domain]));
+}
+
+test('getRegistrableDomain は ICANN セクションの登録単位を返す', () => {
+    assert.equal(getRegistrableDomain('ns1.old-example.co.jp'), 'old-example.co.jp');
+    assert.equal(getRegistrableDomain('NS1.Example.COM.'), 'example.com');
+    // 私的なサフィックスはレジストリの登録単位ではないため使わない。
+    assert.equal(getRegistrableDomain('someone.github.io'), 'github.io');
+    assert.equal(getRegistrableDomain('com'), null);
+});
+
+test('参照先がすべて正常なら ok を返し、NS と CNAME の参照を集める', async () => {
+    const { dependencies } = healthyWorld();
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+
+    assert.equal(result.severity, 'ok');
+    assert.equal(result.zone.apex, 'example.com');
+    assert.deepEqual(result.zone.parentNs, ['ns1.dns-host.net']);
+    assert.deepEqual(result.zone.childNs, ['ns1.dns-host.net']);
+    assert.deepEqual(
+        result.references.map(reference => `${reference.type}:${reference.owner}->${reference.value}`),
+        [
+            'TARGET:example.com->example.com',
+            'NS_PARENT:example.com->ns1.dns-host.net',
+            'NS_CHILD:example.com->ns1.dns-host.net',
+            'CNAME:www.example.com->cdn.dns-host.net'
+        ]
+    );
+    const domains = byDomain(result);
+    assert.equal(domains['example.com'].isTarget, true);
+    assert.equal(domains['dns-host.net'].dns.status, 'DELEGATED');
+    assert.deepEqual(domains['dns-host.net'].referenceTypes, ['NS_PARENT', 'NS_CHILD', 'CNAME']);
+    assert.equal(result.references.at(-1).targetOutcome, 'ANSWER');
+    assert.equal(result.incomplete, false);
+});
+
+test('NS のドメインがレジストリに存在しない場合は danger とする', async () => {
+    // old-dns.net は net ゾーンに委任がなく NXDOMAIN になる。NS 名も解決できない。
+    const { dependencies } = buildWorld({
+        comDelegations: { 'example.com': [{ ns: 'ns1.old-dns.net' }] },
+        extraZones: [exampleZone()]
+    });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    const domains = byDomain(result);
+
+    assert.equal(result.severity, 'danger');
+    assert.equal(domains['old-dns.net'].dns.status, 'NXDOMAIN');
+    assert.equal(domains['old-dns.net'].severity, 'danger');
+    assert.deepEqual(domains['old-dns.net'].reasons, ['NXDOMAIN']);
+    assert.deepEqual(domains['old-dns.net'].rdap, { status: 'DISABLED' });
+    // 委任先が応答しないため、入力したドメイン自体は lame になる。
+    assert.equal(domains['example.com'].dns.status, 'LAME');
+    assert.equal(result.zone.childStatus, 'NO_NS_ADDRESS');
+    assert.deepEqual(result.zone.parentNs, ['ns1.old-dns.net']);
+});
+
+test('CNAME の参照先ドメインが存在しない場合は danger とし、参照先の状態を示す', async () => {
+    const { dependencies } = healthyWorld({ wwwTarget: 'shop.gone-saas.com' });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    const domains = byDomain(result);
+
+    assert.equal(result.severity, 'danger');
+    assert.equal(domains['gone-saas.com'].severity, 'danger');
+    assert.deepEqual(domains['gone-saas.com'].referenceTypes, ['CNAME']);
+    const cname = result.references.find(reference => reference.type === 'CNAME');
+    assert.equal(cname.value, 'shop.gone-saas.com');
+    assert.equal(cname.targetOutcome, 'NXDOMAIN');
+});
+
+test('CNAME の連鎖をたどり、それぞれの参照先を調べる', async () => {
+    const { dependencies } = healthyWorld({
+        wwwTarget: 'alias.dns-host.net',
+        netDelegations: { 'second-hop.net': [{ ns: 'ns.second-hop.net', ip: '203.0.113.70' }] },
+        extraZones: [{
+            name: 'second-hop.net', ip: '203.0.113.70',
+            records: [
+                { type: 'NS', name: 'second-hop.net', data: 'ns.second-hop.net' },
+                { type: 'A', name: 'final.second-hop.net', data: '192.0.2.99' }
+            ]
+        }]
+    });
+    dnsHostZone.records.push({ type: 'CNAME', name: 'alias.dns-host.net', data: 'final.second-hop.net' });
+    try {
+        const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+        const chain = result.references.filter(reference => reference.type === 'CNAME');
+        assert.deepEqual(chain.map(reference => `${reference.owner}->${reference.value}:${reference.targetOutcome}`), [
+            'www.example.com->alias.dns-host.net:CNAME',
+            'alias.dns-host.net->final.second-hop.net:ANSWER'
+        ]);
+        assert.equal(byDomain(result)['second-hop.net'].severity, 'ok');
+    } finally {
+        dnsHostZone.records.pop();
+    }
+});
+
+test('委任先が応答しないドメインは lame として warning にする', async () => {
+    const { dependencies } = healthyWorld({
+        exampleNs: ['ns1.dns-host.net', 'ns.lame-host.net'],
+        netDelegations: { 'lame-host.net': [{ ns: 'ns.lame-host.net', ip: '203.0.113.99' }] },
+        extraZones: [{ name: 'lame-host.net', ip: '203.0.113.99', rcode: 'REFUSED' }]
+    });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    const lame = byDomain(result)['lame-host.net'];
+
+    assert.equal(result.severity, 'warning');
+    assert.equal(lame.dns.status, 'LAME');
+    assert.equal(lame.dns.error, 'REFUSED');
+    assert.deepEqual(lame.dns.nameservers, ['ns.lame-host.net']);
+    assert.deepEqual(lame.reasons, ['LAME']);
+});
+
+test('RDAP の結果で判定を補う', async () => {
+    const { dependencies } = healthyWorld({
+        exampleNs: ['ns1.dns-host.net', 'ns1.old-dns.net', 'ns1.held-dns.net']
+    });
+    const rdap = {
+        'example.com': { status: 'FOUND', statuses: ['active'], expiration: new Date(NOW + 365 * DAY).toISOString() },
+        'dns-host.net': { status: 'FOUND', statuses: ['active'], expiration: new Date(NOW + 10 * DAY).toISOString() },
+        'old-dns.net': { status: 'NOT_FOUND' },
+        'held-dns.net': { status: 'FOUND', statuses: ['client hold', 'redemption period'], expiration: new Date(NOW - DAY).toISOString() }
+    };
+    const result = await checkDomain('example.com', {
+        ...dependencies,
+        rdapEnabled: true,
+        lookupRdap: async domain => rdap[domain] || { status: 'UNSUPPORTED' },
+        now: () => NOW
+    });
+    const domains = byDomain(result);
+
+    assert.equal(domains['example.com'].severity, 'ok');
+    assert.equal(domains['dns-host.net'].severity, 'warning');
+    assert.deepEqual(domains['dns-host.net'].reasons, ['EXPIRING_SOON']);
+    assert.equal(domains['old-dns.net'].severity, 'danger');
+    assert.deepEqual(domains['old-dns.net'].reasons, ['NOT_REGISTERED']);
+    assert.equal(domains['held-dns.net'].severity, 'warning');
+    assert.deepEqual(domains['held-dns.net'].reasons, ['NXDOMAIN_BUT_REGISTERED', 'RDAP_REDEMPTION_PERIOD', 'RDAP_HOLD', 'EXPIRED']);
+    assert.deepEqual(result.domains.map(domain => domain.severity), ['danger', 'warning', 'warning', 'ok']);
+});
+
+test('中断された場合は確認できなかったものとして扱い、不完全と示す', async () => {
+    const { dependencies } = healthyWorld();
+    const controller = new AbortController();
+    controller.abort();
+    const result = await checkDomain('example.com', { ...dependencies, signal: controller.signal, now: () => NOW });
+
+    assert.equal(result.aborted, true);
+    assert.equal(result.incomplete, true);
+    assert.equal(result.domains.length, 1);
+    assert.equal(result.domains[0].dns.status, 'UNKNOWN');
+    assert.equal(result.severity, 'caution');
+});
