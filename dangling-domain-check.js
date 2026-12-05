@@ -180,6 +180,9 @@ async function queryCandidates(candidates, name, qType, ctx) {
             gluelessResolutions++;
             addresses = await ctx.resolveNs(candidate.nsName);
             if (addresses.length === 0) {
+                // 解決の途中で中断や上限に達した場合は、アドレスがないのではなく未確認として扱う。
+                if (ctx.signal?.aborted) return { error: 'ABORTED' };
+                if (ctx.queryBudget.exhausted) return { error: 'QUERY_LIMIT_EXCEEDED' };
                 lastError = 'NO_NS_ADDRESS';
                 continue;
             }
@@ -248,6 +251,7 @@ async function walkFromRoot(queryName, qType, ctx) {
             return {
                 ...base(),
                 outcome: 'ANSWER',
+                authoritative: (response.flags & AUTHORITATIVE_ANSWER) !== 0,
                 server,
                 records: matched.map(record => qType === 'NS' ? normalizeDnsName(record.data) : record.data)
             };
@@ -270,6 +274,15 @@ async function walkFromRoot(queryName, qType, ctx) {
     return { name, qType, zone, referrals, lastReferral: referrals.at(-1) || null, outcome: 'ERROR', error: 'MAX_DEPTH' };
 }
 
+// 親ゾーンから委任されたゾーンの権威サーバーが応答しない場合 (lame delegation)、
+// DNS 事業者側でゾーンが削除されていれば、同じ名前のゾーンを第三者が作成して乗っ取れる可能性がある。
+// 中断や上限による未確認は、不完全な結果として別に示すため、ここでは判定しない。
+function evaluateZone(zone) {
+    const status = zone.childStatus;
+    if (!zone.apex || !status || ['ANSWER', 'NODATA', 'CNAME', 'ABORTED', 'QUERY_LIMIT_EXCEEDED', 'MAX_DEPTH'].includes(status)) return {};
+    return { severity: 'warning', reason: 'ZONE_LAME' };
+}
+
 async function collectReferences(target, ctx) {
     const references = [];
     const targetRegistrable = getRegistrableDomain(target);
@@ -287,6 +300,7 @@ async function collectReferences(target, ctx) {
         targetError: nsWalk.error || null
     };
 
+    let apexReached = false;
     // 委任をたどれた最も深いゾーンが、入力した名前の属するゾーン。レジストリ側のゾーン (TLD など) は対象外。
     if (apexReferral && targetRegistrable && isSubdomainOrEqual(apexReferral.zone, targetRegistrable)) {
         zone.apex = apexReferral.zone;
@@ -298,13 +312,21 @@ async function collectReferences(target, ctx) {
 
         let apexWalk = nsWalk;
         if (nsWalk.name !== zone.apex) apexWalk = await walkFromRoot(zone.apex, 'NS', ctx);
+        // ルートからたどり直す途中 (ルートや TLD のサーバー) で失敗した場合は、委任先に問い合わせていない。
+        apexReached = apexWalk.zone === zone.apex;
         zone.childStatus = apexWalk.outcome === 'ERROR' ? (apexWalk.error || 'ERROR') : apexWalk.outcome;
+        // 委任先が権威を持たずに (キャッシュなどから) NS を返す場合も、ゾーンを提供していない lame delegation。
+        if (apexWalk.outcome === 'ANSWER' && !apexWalk.authoritative) zone.childStatus = 'NOT_AUTHORITATIVE';
         if (apexWalk.outcome === 'ANSWER') {
             zone.childNs = apexWalk.records;
             apexWalk.records.forEach(nsName => references.push({
                 type: 'NS_CHILD', owner: zone.apex, value: nsName
             }));
         }
+    }
+
+    if (apexReached && !ctx.signal?.aborted && !ctx.queryBudget.exhausted) {
+        Object.assign(zone, evaluateZone(zone));
     }
 
     const cnameStarts = [target];
@@ -596,7 +618,7 @@ async function checkDomain(target, dependencies = {}) {
 
     const severityRank = item => SEVERITY_ORDER.indexOf(item.severity || 'ok');
     domains.sort((a, b) => severityRank(b) - severityRank(a));
-    const overall = [...domains, ...references].reduce((worst, item) =>
+    const overall = [...domains, ...references, zone].reduce((worst, item) =>
         severityRank(item) > SEVERITY_ORDER.indexOf(worst) ? item.severity : worst, 'ok');
 
     return {
@@ -739,6 +761,7 @@ export {
     collectReferences,
     createApp,
     evaluateCnameReference,
+    evaluateZone,
     evaluateDomain,
     findTakeoverService,
     getRegistrableDomain,

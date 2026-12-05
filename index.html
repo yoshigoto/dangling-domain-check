@@ -228,6 +228,7 @@ const MESSAGES = {
             aborted: '制限時間内に完了しませんでした。',
             skipped: '調べるドメイン名の数の上限を超えたため、次のドメイン名は調べていません: ',
             childStatus: (apex, status) => `${apex} の権威サーバーから NS レコードを取得できませんでした (${status})。`,
+            zoneLame: (apex, status) => `${apex} は親ゾーンから委任されていますが、委任先のネームサーバーが権威を持って応答しませんでした (${status})。DNS 事業者側でゾーンが削除されている場合、第三者が同じ名前のゾーンを作成して乗っ取れる可能性があります。不要な委任は親ゾーンから削除してください。一時的な通信障害の可能性もあります。`,
             rdapDisabled: 'このサーバーでは RDAP の確認を無効にしています。'
         },
         errors: {
@@ -313,6 +314,7 @@ const MESSAGES = {
             aborted: 'The check did not finish within the time limit.',
             skipped: 'The domain limit was exceeded, so these domains were not checked: ',
             childStatus: (apex, status) => `Could not get NS records from the name servers of ${apex} (${status}).`,
+            zoneLame: (apex, status) => `${apex} is delegated by its parent zone, but the delegated name servers did not respond authoritatively (${status}). If the zone was deleted at the DNS provider, a third party may be able to create a zone with the same name and take it over. Remove unneeded delegations from the parent zone. A temporary network failure is also possible.`,
             rdapDisabled: 'RDAP lookups are disabled on this server.'
         },
         errors: {
@@ -400,7 +402,8 @@ function renderSummary(result) {
     );
     const notes = [];
     if (result.zone?.apex && result.zone.childStatus && result.zone.childStatus !== 'ANSWER') {
-        notes.push(t.notes.childStatus(result.zone.apex, result.zone.childStatus));
+        const note = result.zone.reason === 'ZONE_LAME' ? t.notes.zoneLame : t.notes.childStatus;
+        notes.push(note(result.zone.apex, result.zone.childStatus));
     }
     if (result.incomplete) notes.push(t.notes.incomplete);
     if (result.queryLimitExceeded) notes.push(t.notes.queryLimit);
