@@ -165,6 +165,36 @@ test('同じドメイン内で参照先が NXDOMAIN の CNAME は caution とす
     assert.equal(result.severity, 'caution');
 });
 
+test('CNAME の連鎖では、参照先が内部かどうかを入力したドメイン名と比べて判定する', async () => {
+    const aliasZone = target => ({
+        name: 'alias-host.net', ip: '203.0.113.60',
+        records: [
+            { type: 'NS', name: 'alias-host.net', data: 'ns.alias-host.net' },
+            { type: 'CNAME', name: 'alias.alias-host.net', data: target }
+        ]
+    });
+    const world = target => healthyWorld({
+        wwwTarget: 'alias.alias-host.net',
+        netDelegations: { 'alias-host.net': [{ ns: 'ns.alias-host.net', ip: '203.0.113.60' }] },
+        extraZones: [aliasZone(target)]
+    });
+    const lastCname = result => result.references.filter(reference => reference.type === 'CNAME').at(-1);
+
+    // 途中の名前と同じドメインでも、入力したドメイン名から見れば第三者のドメイン。
+    const external = lastCname(await checkDomain('example.com', { ...world('missing.alias-host.net').dependencies, now: () => NOW }));
+    assert.equal(external.owner, 'alias.alias-host.net');
+    assert.equal(external.targetOutcome, 'NXDOMAIN');
+    assert.equal(external.severity, 'warning');
+    assert.equal(external.reason, 'DANGLING_CNAME');
+
+    // 第三者のドメインを経由しても、最後の参照先が入力したドメイン内なら内部。
+    const internal = lastCname(await checkDomain('example.com', { ...world('old.example.com').dependencies, now: () => NOW }));
+    assert.equal(internal.value, 'old.example.com');
+    assert.equal(internal.targetOutcome, 'NXDOMAIN');
+    assert.equal(internal.severity, 'caution');
+    assert.equal(internal.reason, 'DANGLING_CNAME_INTERNAL');
+});
+
 test('CNAME の連鎖をたどり、それぞれの参照先を調べる', async () => {
     const { dependencies } = healthyWorld({
         wwwTarget: 'alias.dns-host.net',
