@@ -98,7 +98,7 @@
         td.mono, span.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
         td.nowrap { white-space: nowrap; word-break: normal; }
         .domains-table .dns-column { min-width: 24ch; }
-        .domains-table .rdap-column { width: 1%; }
+        .domains-table .rdap-column { min-width: 20ch; }
         ul.compact { margin: 0; padding-left: 1.2em; }
         .advice { margin-top: 6px; color: #7b241c; }
         .muted { color: #777; font-size: 13px; }
@@ -426,12 +426,16 @@ function renderDomains(result) {
     const rows = result.domains.map(domain => {
         const dnsCell = el('td', { className: 'dns-column' }, t.dnsStatus[domain.dns.status] || domain.dns.status);
         if (domain.dns.nameservers?.length) {
-            dnsCell.append(el('div', { className: 'muted' }, `${t.nameservers}: `,
-                el('span', { className: 'mono' }, domain.dns.nameservers.join(', '))));
+            dnsCell.append(el('div', { className: 'muted' }, `${t.nameservers}:`,
+                el('ul', { className: 'compact' }, domain.dns.nameservers.map(nameserver =>
+                    el('li', {}, el('span', { className: 'mono' }, nameserver))))));
         }
         const rdapCell = el('td', { className: 'rdap-column' }, t.rdapStatus[domain.rdap.status] || domain.rdap.status);
         if (domain.rdap.expiration) rdapCell.append(el('div', { className: 'muted' }, `${t.expiration}: ${formatDate(domain.rdap.expiration)}`));
-        if (domain.rdap.statuses?.length) rdapCell.append(el('div', { className: 'muted mono' }, domain.rdap.statuses.join(', ')));
+        if (domain.rdap.statuses?.length) {
+            rdapCell.append(el('ul', { className: 'compact muted' }, domain.rdap.statuses.map(status =>
+                el('li', {}, el('span', { className: 'mono' }, status)))));
+        }
 
         const detailCell = el('td', {}, domain.reasons.length
             ? el('ul', { className: 'compact' }, domain.reasons.map(reason => el('li', {}, t.reasons[reason] || reason)))
