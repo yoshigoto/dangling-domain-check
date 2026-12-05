@@ -127,6 +127,8 @@ test('サブドメイン検査が無効なら、CT と直接指定の両方を A
         assert.match(html, /label\.checkbox-label\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
         assert.match(html, /data-http-check-enabled="false"/);
         assert.match(html, /id="include-http-check-control" hidden/);
+        assert.doesNotMatch(html, /subdomain-check-disabled-note|http-check-disabled-note/);
+        assert.doesNotMatch(html, /このサーバーでは (サブドメイン検査|HTTP\/HTTPS 検査) が無効です。/);
     });
 });
 
@@ -136,9 +138,10 @@ test('サブドメイン検査を有効にした画面ではチェック項目�
         assert.match(html, /data-subdomain-check-enabled="true"/);
         assert.match(html, /id="include-subdomains-control"/);
         assert.doesNotMatch(html, /id="include-subdomains-control" hidden/);
-        assert.match(html, /id="subdomain-check-disabled-note" hidden/);
+        assert.match(html, /<div class="domain-input-row">\s*<input type="text" id="domain"[^>]*>\s*<button id="start-btn"[^>]*>調査スタート<\/button>/);
         assert.match(html, /data-http-check-enabled="false"/);
         assert.match(html, /id="include-http-check-control" hidden/);
+        assert.doesNotMatch(html, /subdomain-check-disabled-note|http-check-disabled-note/);
     }, { subdomainCheckEnabled: true });
 });
 
@@ -192,7 +195,7 @@ test('HTTP 検査を有効にした画面では項目を表示し、許可リス
         assert.match(html, /data-http-check-enabled="true"/);
         assert.match(html, /id="include-http-check-control"/);
         assert.doesNotMatch(html, /id="include-http-check-control" hidden/);
-        assert.match(html, /id="http-check-disabled-note" hidden/);
+        assert.doesNotMatch(html, /subdomain-check-disabled-note|http-check-disabled-note/);
     }, { httpCheckEnabled: true, httpCheckAllowedDomains: ['example.com'] });
 
     assert.throws(

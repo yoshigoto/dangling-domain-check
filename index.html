@@ -35,15 +35,14 @@
         .language-switch:hover { text-decoration: underline; }
         .lead { color: #555; line-height: 1.7; margin-top: 0; }
         .input-form-container {
-            display: flex;
-            align-items: flex-end;
-            gap: 16px;
             margin-bottom: 20px;
-            flex-wrap: wrap;
         }
-        .input-group { flex: 1 1 560px; min-width: 260px; }
+        .input-group { width: 100%; }
+        .domain-input-row { display: flex; align-items: center; gap: 16px; }
         label { display: block; margin-bottom: 8px; color: #34495e; font-weight: bold; }
         input[type="text"] {
+            flex: 1;
+            min-width: 0;
             width: 100%;
             padding: 10px;
             border: 1px solid #ccc;
@@ -123,13 +122,13 @@
     <form id="check-form" class="input-form-container">
         <div class="input-group">
             <label id="domain-label" for="domain">調査するドメイン名</label>
-            <input type="text" id="domain" placeholder="example.jp" autofocus>
+            <div class="domain-input-row">
+                <input type="text" id="domain" placeholder="example.jp" autofocus>
+                <button id="start-btn" class="btn-main" type="submit">調査スタート</button>
+            </div>
             <label class="checkbox-label" id="include-subdomains-control" hidden><input type="checkbox" id="include-subdomains"><span id="include-subdomains-label">サブドメインも調べる (Certificate Transparency ログからサブドメインを集め、その CNAME レコードも調べます。入力したドメイン名が外部のログ検索サービスに送信され、時間がかかります)</span></label>
-            <p class="muted" id="subdomain-check-disabled-note">このサーバーではサブドメイン検査が無効です。</p>
             <label class="checkbox-label" id="include-http-check-control" hidden><input type="checkbox" id="include-http-check"><span id="include-http-check-label">HTTP/HTTPS の応答状態も確認する (CNAME の参照元に HEAD リクエストを送り、応答コードだけを表示します。本文やテイクオーバー可能性は判定しません。管理者が許可したドメインだけが対象です)</span></label>
-            <p class="muted" id="http-check-disabled-note">このサーバーでは HTTP/HTTPS 検査が無効です。</p>
         </div>
-        <button id="start-btn" class="btn-main" type="submit">調査スタート</button>
     </form>
 
     <div id="result-container">
@@ -159,16 +158,12 @@ const domainInput = document.getElementById('domain');
 const startButton = document.getElementById('start-btn');
 const subdomainsCheckbox = document.getElementById('include-subdomains');
 const subdomainsControl = document.getElementById('include-subdomains-control');
-const subdomainCheckDisabledNote = document.getElementById('subdomain-check-disabled-note');
 const subdomainCheckEnabled = document.documentElement.dataset.subdomainCheckEnabled === 'true';
 subdomainsControl.hidden = !subdomainCheckEnabled;
-subdomainCheckDisabledNote.hidden = subdomainCheckEnabled;
 const httpCheckCheckbox = document.getElementById('include-http-check');
 const httpCheckControl = document.getElementById('include-http-check-control');
-const httpCheckDisabledNote = document.getElementById('http-check-disabled-note');
 const httpCheckEnabled = document.documentElement.dataset.httpCheckEnabled === 'true';
 httpCheckControl.hidden = !httpCheckEnabled;
-httpCheckDisabledNote.hidden = httpCheckEnabled;
 const resultContainer = document.getElementById('result-container');
 const STORAGE_KEY = 'dangling-domain-check-domain';
 const appBasePath = isEnglish
@@ -403,9 +398,7 @@ if (isEnglish) {
         'lead': 'Checks whether the domain names referenced by NS and CNAME records have expired and can be registered by anyone, and whether CNAME records still point to deleted cloud resources (subdomain takeover). Both can let a third party take over name resolution.',
         'domain-label': 'Domain name to check',
         'include-subdomains-label': 'Also check subdomains (collects subdomains from Certificate Transparency logs and checks their CNAME records too. The input domain name is sent to external log search services, and the check takes longer)',
-        'subdomain-check-disabled-note': 'Subdomain checks are disabled on this server.',
         'include-http-check-label': 'Also check HTTP/HTTPS response status (sends HEAD requests to CNAME owner names and displays status codes only. No response body or takeover possibility is assessed. Only administrator-allowlisted domains are checked)',
-        'http-check-disabled-note': 'HTTP/HTTPS checks are disabled on this server.',
         'start-btn': 'Start check',
         'initial-prompt': 'Enter a domain name and start the check.',
         'about-title': 'How it works',
