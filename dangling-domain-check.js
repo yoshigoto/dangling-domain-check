@@ -234,9 +234,15 @@ async function walkFromRoot(queryName, qType, ctx) {
         const base = () => ({ name, qType, zone, referrals, lastReferral: referrals.at(-1) || null });
         const { response, error, server } = await queryCandidates(candidates, name, qType, ctx);
         if (!response) return { ...base(), outcome: 'ERROR', error };
-        if (response.rcode === 'NXDOMAIN') return { ...base(), outcome: 'NXDOMAIN', server };
-
         const answers = response.answers || [];
+        // CNAME の参照先が同じゾーン内で存在しない場合、権威サーバーは CNAME を含めて NXDOMAIN を返す (RFC 6604)。
+        // この NXDOMAIN は参照先のものなので、問い合わせた名前自体の NXDOMAIN とは扱わず、CNAME として返す。
+        if (response.rcode === 'NXDOMAIN') {
+            const cname = answers.find(record => record.type === 'CNAME' && normalizeDnsName(record.name) === name);
+            if (cname) return { ...base(), outcome: 'CNAME', server, target: normalizeDnsName(cname.data) };
+            return { ...base(), outcome: 'NXDOMAIN', server };
+        }
+
         const matched = answers.filter(record => record.type === qType && normalizeDnsName(record.name) === name);
         if (matched.length > 0) {
             return {

@@ -30,8 +30,15 @@ export function createFakeDns(zones, nameserverAddresses = {}) {
         const matched = records.filter(record => record.name === name && record.type === type);
         if (matched.length > 0) return { rcode: 'NOERROR', flags: 0x400, answers: matched, authorities: [], additionals: [] };
         const cname = records.find(record => record.name === name && record.type === 'CNAME');
-        if (cname) return { rcode: 'NOERROR', flags: 0x400, answers: [cname], authorities: [], additionals: [] };
         const soa = [{ type: 'SOA', name: zone.name, data: {}, ttl: 300 }];
+        if (cname) {
+            // CNAME の参照先が同じゾーン内で存在しない場合、実際の権威サーバーは CNAME を含めて NXDOMAIN を返す。
+            const target = cname.data;
+            const targetMissing = isSubdomainOrEqual(target, zone.name)
+                && !Object.keys(zone.delegations || {}).some(child => isSubdomainOrEqual(target, child))
+                && !records.some(record => isSubdomainOrEqual(record.name, target));
+            return { rcode: targetMissing ? 'NXDOMAIN' : 'NOERROR', flags: 0x400, answers: [cname], authorities: targetMissing ? soa : [], additionals: [] };
+        }
         if (name === zone.name || records.some(record => isSubdomainOrEqual(record.name, name))) {
             return { rcode: 'NOERROR', flags: 0x400, answers: [], authorities: soa, additionals: [] };
         }
