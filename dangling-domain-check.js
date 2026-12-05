@@ -719,7 +719,7 @@ function createApp(dependencies = {}) {
 
 function startServer() {
     const host = process.env.HOST || '127.0.0.1';
-    const port = Number(process.env.PORT) || 3005;
+    const port = Number(process.env.PORT) || 3004;
     const rdapEnabled = process.env.RDAP_DISABLED !== '1';
     const app = createApp({ rdapEnabled });
     const server = app.listen(port, host, () => console.log(`Server running on http://${host}:${port}`));

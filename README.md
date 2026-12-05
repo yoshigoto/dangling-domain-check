@@ -58,16 +58,16 @@ npm install
 npm start
 ```
 
-既定では `127.0.0.1:3005` で HTTP を待ち受けます。変更する場合は `HOST` と `PORT` を指定します。RDAP の問い合わせを行わない場合は `RDAP_DISABLED=1` を指定します。
+既定では `127.0.0.1:3004` で HTTP を待ち受けます。変更する場合は `HOST` と `PORT` を指定します。RDAP の問い合わせを行わない場合は `RDAP_DISABLED=1` を指定します。
 
 ```sh
-HOST=127.0.0.1 PORT=3005 RDAP_DISABLED=1 npm start
+HOST=127.0.0.1 PORT=3004 RDAP_DISABLED=1 npm start
 ```
 
-ブラウザーで `http://127.0.0.1:3005/` (英語版は `/en/`) にアクセスします。URL の `domain` パラメーターで調査対象を指定することもできます。
+ブラウザーで `http://127.0.0.1:3004/` (英語版は `/en/`) にアクセスします。URL の `domain` パラメーターで調査対象を指定することもできます。
 
 ```text
-http://127.0.0.1:3005/?domain=example.com
+http://127.0.0.1:3004/?domain=example.com
 ```
 
 外部に公開する場合は、Node.js をループバックで待ち受けさせ、Nginx などのリバースプロキシで HTTPS を終端してください。FreeBSD 向けの rc.d スクリプトを `FreeBSD/rc.d/dangling_domain_check` に用意しています。
@@ -76,7 +76,7 @@ http://127.0.0.1:3005/?domain=example.com
 
 ```sh
 curl -s -X POST -H 'Content-Type: application/json' \
-  -d '{"domain":"example.com"}' http://127.0.0.1:3005/api/check
+  -d '{"domain":"example.com"}' http://127.0.0.1:3004/api/check
 ```
 
 応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`)、集めた参照 (`references`。参照先が存在しない CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメインごとの結果 (`domains`) が含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`RATE_LIMITED`、`BUSY` など) で返します。
