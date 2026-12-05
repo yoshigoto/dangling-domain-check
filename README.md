@@ -51,7 +51,18 @@ NXDOMAIN は、登録されていても停止 (hold) などで DNS から除か�
 
 対象のサービスは [can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) の情報のうち、NXDOMAIN で判別できるものを参考にしています。
 
-判定は DNS だけで行い、HTTP の応答内容は確認しません。そのため、存在しない名前にもワイルドカードで応答するサービス (Amazon S3、GitHub Pages、Heroku など) のリソースの放置は検出できません。また、調べる CNAME レコードは入力したドメイン名と `www.` 付きのドメイン名だけです。`shop.example.com` のような他のサブドメインは、そのドメイン名を入力して調べてください。
+判定は DNS だけで行い、HTTP の応答内容は確認しません。そのため、存在しない名前にもワイルドカードで応答するサービス (Amazon S3、GitHub Pages、Heroku など) のリソースの放置は検出できません。また、既定で調べる CNAME レコードは入力したドメイン名と `www.` 付きのドメイン名だけです。他のサブドメインは、次の「サブドメインを調べる」を使うか、そのドメイン名を入力して調べてください。
+
+### サブドメインを調べる
+
+DNS には、ゾーン内の名前を一覧する方法がありません。そこで、画面の「サブドメインも調べる」(API では `ct`) を選ぶと、[Certificate Transparency](https://certificate.transparency.dev/) (CT) ログに記録された、入力したドメイン名の下の名前を集めて、それぞれの CNAME レコードを調べます。判定は、上の「サブドメインテイクオーバー」と同じです。
+
+- 名前は、まず [crt.sh](https://crt.sh/) で検索し、失敗したら [Cert Spotter](https://sslmate.com/certspotter/) の API で代替します。Cert Spotter は取得するページ数に上限があり、一部しか取得できなかった場合は不完全な結果として示します。
+- 入力したドメイン名が外部のログ検索サービスに送信されるため、リクエストで指定した場合だけ使います。サーバーで無効にする場合は `CT_DISABLED=1` を指定します。
+- 調べる名前は 100 件までです。新しい証明書の名前を優先し、超えた分は不完全な結果として示します。ワイルドカード証明書は、基底の名前 (`*.dev.example.com` なら `dev.example.com`) を調べます。
+- ゾーンの権威サーバーへ直接問い合わせるため、1 つの名前あたりの DNS メッセージは少なくて済みます。
+- 証明書が発行されていない名前は見つかりません。ワイルドカードの CNAME レコードがあるゾーンでは、同じ参照が複数の名前で見つかります。
+- 名前の一覧は API の `subdomains` で直接指定することもできます (CT ログの名前と合わせて調べます)。
 
 DNS 用語は [JPRS 用語辞典](https://jprs.jp/glossary/dic.html) および [RFC 9499: DNS Terminology](https://www.rfc-editor.org/rfc/rfc9499.html) を参考にしています。「登録単位のドメイン名」は、このツールで Public Suffix List に基づいて求めるドメイン名を指します。
 
@@ -64,7 +75,7 @@ npm install
 npm start
 ```
 
-既定では `127.0.0.1:3004` で HTTP を待ち受けます。変更する場合は `HOST` と `PORT` を指定します。RDAP の問い合わせを行わない場合は `RDAP_DISABLED=1` を指定します。
+既定では `127.0.0.1:3004` で HTTP を待ち受けます。変更する場合は `HOST` と `PORT` を指定します。RDAP の問い合わせを行わない場合は `RDAP_DISABLED=1`、CT ログの利用を無効にする場合は `CT_DISABLED=1` を指定します。
 
 ```sh
 HOST=127.0.0.1 PORT=3004 RDAP_DISABLED=1 npm start
@@ -87,14 +98,22 @@ curl -s -X POST -H 'Content-Type: application/json' \
   -d '{"domain":"example.com"}' http://127.0.0.1:3004/api/check
 ```
 
-応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`)、集めた参照 (`references`。参照先が存在しない CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`RATE_LIMITED`、`BUSY` など) で返します。
+サブドメインを調べる場合は、`ct` に `true` を、調べる名前を直接指定する場合は、入力したドメイン名の下のホスト名の配列を `subdomains` に指定します (100 件まで)。
+
+```sh
+curl -s -X POST -H 'Content-Type: application/json' \
+  -d '{"domain":"example.com","ct":true,"subdomains":["shop.example.com"]}' http://127.0.0.1:3004/api/check
+```
+
+応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`)、集めた参照 (`references`。参照先が存在しない CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数と CT ログの取得状況 (`subdomains`) も含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`RATE_LIMITED`、`BUSY` など) で返します。
 
 ## 制限
 
-- 1 回の検査で送信する DNS メッセージは 1,000 件まで、調べる登録単位のドメイン名は 20 件まで、検査時間は 60 秒までです。上限に達した場合は結果が不完全であることを表示します。
+- 1 回の検査で送信する DNS メッセージは 1,000 件まで、調べる登録単位のドメイン名は 20 件まで、検査時間は 60 秒までです。サブドメインを調べる場合は、DNS メッセージが 2,500 件まで、登録単位のドメイン名が 50 件までです。上限に達した場合は結果が不完全であることを表示します。
 - 問い合わせ先は公開のユニキャストアドレスに限ります。
 - 1 クライアントあたり 1 分間に 6 回まで、同時に 1 件まで検査できます。サーバー全体では同時に 4 件までです。
 - RDAP は bootstrap に登録された HTTPS の URL だけに問い合わせ、リダイレクトはたどりません。応答は 512 KiB まで、タイムアウトは 8 秒です。結果は 1 時間 (失敗は 1 分) キャッシュします。
+- CT ログの検索は、1 つのサービスあたり 15 秒、応答は 8 MiB までで、リダイレクトはたどりません。結果は 1 時間 (失敗は 1 分) キャッシュします。
 - このバージョンでは NS レコードと CNAME レコードだけを調べます。MX、SRV、SPF の `include:`、DMARC の報告先などは対象外です。
 - 参照先のドメイン名の NS レコードがさらに別のドメイン名を参照している場合 (2 段目以降の参照) は調べません。
 

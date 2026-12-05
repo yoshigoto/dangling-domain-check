@@ -54,6 +54,32 @@ test('不正なドメイン名と不正な JSON は 400 を返す', async () => 
     });
 });
 
+test('subdomains と ct は入力したドメイン名の下の名前と真偽値だけを受け付ける', async () => {
+    await withServer(dependencies, async base => {
+        const post = body => fetch(`${base}/api/check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        for (const extra of [
+            { subdomains: ['www.example.org'] },
+            { subdomains: ['example.com'] },
+            { subdomains: 'a.example.com' },
+            { subdomains: Array.from({ length: 101 }, (_, index) => `h${index}.example.com`) },
+            { ct: 'yes' }
+        ]) {
+            const response = await post({ domain: 'example.com', ...extra });
+            assert.equal(response.status, 400);
+            assert.equal((await response.json()).error, 'INVALID_SUBDOMAINS');
+        }
+
+        const response = await post({ domain: 'example.com', subdomains: ['A.example.com', 'a.example.com'] });
+        assert.equal(response.status, 200);
+        const result = await response.json();
+        assert.deepEqual(result.subdomains, { candidates: 1, checked: 1, skipped: 0, ct: { status: 'NOT_REQUESTED' } });
+    });
+});
+
 test('画面は日本語と英語で返し、インラインスクリプトを CSP のハッシュで許可する', async () => {
     const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
     const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
