@@ -147,6 +147,10 @@ const domainInput = document.getElementById('domain');
 const startButton = document.getElementById('start-btn');
 const resultContainer = document.getElementById('result-container');
 const STORAGE_KEY = 'dangling-domain-check-domain';
+const appBasePath = isEnglish
+    ? window.location.pathname.replace(/en\/?$/, '')
+    : window.location.pathname;
+const apiUrl = `${appBasePath.endsWith('/') ? appBasePath : `${appBasePath}/`}api/check`;
 
 const MESSAGES = {
     ja: {
@@ -513,7 +517,7 @@ async function startCheck() {
     startButton.disabled = true;
     resultContainer.replaceChildren(el('p', { className: 'muted' }, t.checking));
     try {
-        const response = await fetch('/api/check', {
+        const response = await fetch(apiUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ domain })

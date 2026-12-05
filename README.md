@@ -72,6 +72,8 @@ http://127.0.0.1:3004/?domain=example.com
 
 外部に公開する場合は、Node.js をループバックで待ち受けさせ、Nginx などのリバースプロキシで HTTPS を終端してください。FreeBSD 向けの rc.d スクリプトを `FreeBSD/rc.d/dangling_domain_check` に用意しています。
 
+`/dangling-domain-check/` のようなサブパスで公開する場合は、ページと API の両方をそのパスの下でプロキシし、バックエンドに転送するときにサブパスを取り除いてください。たとえば、ブラウザーからの API リクエストは `/dangling-domain-check/api/check` となり、バックエンドでは `/api/check` として処理されます。バックエンドの既定ポートは `3004` です。
+
 ## API
 
 ```sh
