@@ -270,6 +270,15 @@ async function walkFromRoot(queryName, qType, ctx) {
     return { name, qType, zone, referrals, lastReferral: referrals.at(-1) || null, outcome: 'ERROR', error: 'MAX_DEPTH' };
 }
 
+// 親ゾーンから委任されたゾーンの権威サーバーが応答しない場合 (lame delegation)、
+// DNS 事業者側でゾーンが削除されていれば、同じ名前のゾーンを第三者が作成して乗っ取れる可能性がある。
+// 中断による未確認は不完全な結果として別に示すため、ここでは判定しない。
+function evaluateZone(zone) {
+    const status = zone.childStatus;
+    if (!zone.apex || !status || ['ANSWER', 'NODATA', 'CNAME', 'ABORTED', 'QUERY_LIMIT_EXCEEDED'].includes(status)) return {};
+    return { severity: 'warning', reason: 'ZONE_LAME' };
+}
+
 async function collectReferences(target, ctx) {
     const references = [];
     const targetRegistrable = getRegistrableDomain(target);
@@ -306,6 +315,8 @@ async function collectReferences(target, ctx) {
             }));
         }
     }
+
+    Object.assign(zone, evaluateZone(zone));
 
     const cnameStarts = [target];
     if (zone.apex === target) cnameStarts.push(`www.${target}`);
@@ -596,7 +607,7 @@ async function checkDomain(target, dependencies = {}) {
 
     const severityRank = item => SEVERITY_ORDER.indexOf(item.severity || 'ok');
     domains.sort((a, b) => severityRank(b) - severityRank(a));
-    const overall = [...domains, ...references].reduce((worst, item) =>
+    const overall = [...domains, ...references, zone].reduce((worst, item) =>
         severityRank(item) > SEVERITY_ORDER.indexOf(worst) ? item.severity : worst, 'ok');
 
     return {
@@ -739,6 +750,7 @@ export {
     collectReferences,
     createApp,
     evaluateCnameReference,
+    evaluateZone,
     evaluateDomain,
     findTakeoverService,
     getRegistrableDomain,

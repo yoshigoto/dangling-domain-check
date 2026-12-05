@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { checkDomain, findTakeoverService, getRegistrableDomain } from '../dangling-domain-check.js';
+import { checkDomain, evaluateZone, findTakeoverService, getRegistrableDomain } from '../dangling-domain-check.js';
 import { buildWorld } from './fake-dns.js';
 
 const NOW = Date.parse('2026-12-01T00:00:00Z');
@@ -282,6 +282,38 @@ test('委任先が応答しないドメインは lame として warning にす�
     assert.equal(lame.dns.error, 'REFUSED');
     assert.deepEqual(lame.dns.nameservers, ['ns.lame-host.net']);
     assert.deepEqual(lame.reasons, ['LAME']);
+});
+
+test('委任されたゾーンの権威サーバーが応答しない場合は、ネームサーバーのドメインが正常でも warning とする', async () => {
+    const { dependencies } = buildWorld({
+        comDelegations: { 'example.com': [{ ns: 'ns.example.com', ip: '198.51.100.10' }] },
+        extraZones: [
+            {
+                name: 'example.com', ip: '198.51.100.10',
+                delegations: { 'sub.example.com': [{ ns: 'ns.sub.example.com', ip: '203.0.113.9' }] },
+                records: [
+                    { type: 'NS', name: 'example.com', data: 'ns.example.com' },
+                    { type: 'A', name: 'ns.example.com', data: '198.51.100.10' }
+                ]
+            },
+            { name: 'sub.example.com', ip: '203.0.113.9', rcode: 'REFUSED' }
+        ]
+    });
+    const result = await checkDomain('www.sub.example.com', { ...dependencies, now: () => NOW });
+
+    assert.equal(result.zone.apex, 'sub.example.com');
+    assert.equal(result.zone.childStatus, 'REFUSED');
+    assert.equal(result.zone.severity, 'warning');
+    assert.equal(result.zone.reason, 'ZONE_LAME');
+    assert.equal(result.severity, 'warning');
+    assert.ok(result.domains.every(domain => domain.severity === 'ok'));
+});
+
+test('ゾーンの確認が中断された場合は、lame とは判定しない', () => {
+    assert.deepEqual(evaluateZone({ apex: 'example.com', childStatus: 'ABORTED' }), {});
+    assert.deepEqual(evaluateZone({ apex: 'example.com', childStatus: 'QUERY_LIMIT_EXCEEDED' }), {});
+    assert.deepEqual(evaluateZone({ apex: 'example.com', childStatus: 'ANSWER' }), {});
+    assert.deepEqual(evaluateZone({ apex: null, childStatus: null }), {});
 });
 
 test('RDAP の結果で判定を補う', async () => {
