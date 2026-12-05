@@ -362,9 +362,24 @@ test('ネームサーバー名の解決中に中断された場合は、ゾー�
     assert.ok(!result.domains.some(domain => domain.reasons.includes('LAME')));
 });
 
+test('apex の NS をルートからたどり直す途中で失敗した場合は、委任先に問い合わせていないため lame とは判定しない', async () => {
+    const { dependencies } = subZoneWorld({ glue: true });
+    const query = dependencies.queryDirectlyUDP;
+    dependencies.queryDirectlyUDP = async (name, serverIp, ...rest) =>
+        serverIp === '192.5.6.30' && name === 'sub.example.com'
+            ? { error: 'TIMEOUT', name, serverIp }
+            : query(name, serverIp, ...rest);
+    const result = await checkDomain('www.sub.example.com', { ...dependencies, now: () => NOW });
+
+    assert.equal(result.zone.apex, 'sub.example.com');
+    assert.equal(result.zone.childStatus, 'TIMEOUT');
+    assert.equal(result.zone.severity, undefined);
+});
+
 test('ゾーンの確認が中断された場合は、lame とは判定しない', () => {
     assert.deepEqual(evaluateZone({ apex: 'example.com', childStatus: 'ABORTED' }), {});
     assert.deepEqual(evaluateZone({ apex: 'example.com', childStatus: 'QUERY_LIMIT_EXCEEDED' }), {});
+    assert.deepEqual(evaluateZone({ apex: 'example.com', childStatus: 'MAX_DEPTH' }), {});
     assert.deepEqual(evaluateZone({ apex: 'example.com', childStatus: 'ANSWER' }), {});
     assert.deepEqual(evaluateZone({ apex: null, childStatus: null }), {});
 });

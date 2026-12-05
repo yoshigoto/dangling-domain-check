@@ -276,10 +276,10 @@ async function walkFromRoot(queryName, qType, ctx) {
 
 // 親ゾーンから委任されたゾーンの権威サーバーが応答しない場合 (lame delegation)、
 // DNS 事業者側でゾーンが削除されていれば、同じ名前のゾーンを第三者が作成して乗っ取れる可能性がある。
-// 中断による未確認は不完全な結果として別に示すため、ここでは判定しない。
+// 中断や上限による未確認は、不完全な結果として別に示すため、ここでは判定しない。
 function evaluateZone(zone) {
     const status = zone.childStatus;
-    if (!zone.apex || !status || ['ANSWER', 'NODATA', 'CNAME', 'ABORTED', 'QUERY_LIMIT_EXCEEDED'].includes(status)) return {};
+    if (!zone.apex || !status || ['ANSWER', 'NODATA', 'CNAME', 'ABORTED', 'QUERY_LIMIT_EXCEEDED', 'MAX_DEPTH'].includes(status)) return {};
     return { severity: 'warning', reason: 'ZONE_LAME' };
 }
 
@@ -300,6 +300,7 @@ async function collectReferences(target, ctx) {
         targetError: nsWalk.error || null
     };
 
+    let apexReached = false;
     // 委任をたどれた最も深いゾーンが、入力した名前の属するゾーン。レジストリ側のゾーン (TLD など) は対象外。
     if (apexReferral && targetRegistrable && isSubdomainOrEqual(apexReferral.zone, targetRegistrable)) {
         zone.apex = apexReferral.zone;
@@ -311,6 +312,8 @@ async function collectReferences(target, ctx) {
 
         let apexWalk = nsWalk;
         if (nsWalk.name !== zone.apex) apexWalk = await walkFromRoot(zone.apex, 'NS', ctx);
+        // ルートからたどり直す途中 (ルートや TLD のサーバー) で失敗した場合は、委任先に問い合わせていない。
+        apexReached = apexWalk.zone === zone.apex;
         zone.childStatus = apexWalk.outcome === 'ERROR' ? (apexWalk.error || 'ERROR') : apexWalk.outcome;
         // 委任先が権威を持たずに (キャッシュなどから) NS を返す場合も、ゾーンを提供していない lame delegation。
         if (apexWalk.outcome === 'ANSWER' && !apexWalk.authoritative) zone.childStatus = 'NOT_AUTHORITATIVE';
@@ -322,7 +325,7 @@ async function collectReferences(target, ctx) {
         }
     }
 
-    if (!ctx.signal?.aborted && !ctx.queryBudget.exhausted) {
+    if (apexReached && !ctx.signal?.aborted && !ctx.queryBudget.exhausted) {
         Object.assign(zone, evaluateZone(zone));
     }
 
