@@ -123,7 +123,8 @@
         <div class="input-group">
             <label id="domain-label" for="domain">調査するドメイン名</label>
             <input type="text" id="domain" placeholder="example.jp" autofocus>
-            <label class="checkbox-label"><input type="checkbox" id="include-subdomains"><span id="include-subdomains-label">サブドメインも調べる (Certificate Transparency ログからサブドメインを集め、その CNAME レコードも調べます。入力したドメイン名が外部のログ検索サービスに送信され、時間がかかります)</span></label>
+            <label class="checkbox-label" id="include-subdomains-control" hidden><input type="checkbox" id="include-subdomains"><span id="include-subdomains-label">サブドメインも調べる (Certificate Transparency ログからサブドメインを集め、その CNAME レコードも調べます。入力したドメイン名が外部のログ検索サービスに送信され、時間がかかります)</span></label>
+            <p class="muted" id="subdomain-check-disabled-note">このサーバーではサブドメイン検査が無効です。</p>
         </div>
         <button id="start-btn" class="btn-main" type="submit">調査スタート</button>
     </form>
@@ -153,6 +154,11 @@ const isEnglish = document.documentElement?.lang === 'en';
 const domainInput = document.getElementById('domain');
 const startButton = document.getElementById('start-btn');
 const subdomainsCheckbox = document.getElementById('include-subdomains');
+const subdomainsControl = document.getElementById('include-subdomains-control');
+const subdomainCheckDisabledNote = document.getElementById('subdomain-check-disabled-note');
+const subdomainCheckEnabled = document.documentElement.dataset.subdomainCheckEnabled === 'true';
+subdomainsControl.hidden = !subdomainCheckEnabled;
+subdomainCheckDisabledNote.hidden = subdomainCheckEnabled;
 const resultContainer = document.getElementById('result-container');
 const STORAGE_KEY = 'dangling-domain-check-domain';
 const appBasePath = isEnglish
@@ -247,7 +253,8 @@ const MESSAGES = {
             BUSY: 'サーバーが混み合っています。しばらく待ってから再度お試しください。',
             BAD_REQUEST: '不正なリクエストです。',
             INTERNAL_ERROR: '内部エラーが発生しました。',
-            NETWORK: 'サーバーと通信できませんでした。'
+            NETWORK: 'サーバーと通信できませんでした。',
+            SUBDOMAIN_CHECK_DISABLED: 'このサーバーではサブドメイン検査が無効です。'
         },
         checking: '調査中です。参照先が多い場合は 1 分ほどかかります…',
         noDomains: '調べる対象のドメイン名はありませんでした。'
@@ -338,7 +345,8 @@ const MESSAGES = {
             BUSY: 'The server is busy. Please wait and try again.',
             BAD_REQUEST: 'Bad request.',
             INTERNAL_ERROR: 'An internal error occurred.',
-            NETWORK: 'Could not connect to the server.'
+            NETWORK: 'Could not connect to the server.',
+            SUBDOMAIN_CHECK_DISABLED: 'Subdomain checks are disabled on this server.'
         },
         checking: 'Checking. This can take about a minute when there are many references...',
         noDomains: 'No domains to check were found.'
@@ -353,6 +361,7 @@ if (isEnglish) {
         'lead': 'Checks whether the domain names referenced by NS and CNAME records have expired and can be registered by anyone, and whether CNAME records still point to deleted cloud resources (subdomain takeover). Both can let a third party take over name resolution.',
         'domain-label': 'Domain name to check',
         'include-subdomains-label': 'Also check subdomains (collects subdomains from Certificate Transparency logs and checks their CNAME records too. The input domain name is sent to external log search services, and the check takes longer)',
+        'subdomain-check-disabled-note': 'Subdomain checks are disabled on this server.',
         'start-btn': 'Start check',
         'initial-prompt': 'Enter a domain name and start the check.',
         'about-title': 'How it works',
@@ -569,7 +578,7 @@ async function startCheck() {
         const response = await fetch(apiUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ domain, ct: subdomainsCheckbox.checked })
+            body: JSON.stringify({ domain, ct: subdomainCheckEnabled && subdomainsCheckbox.checked })
         });
         const result = await response.json().catch(() => ({ success: false, error: 'INTERNAL_ERROR' }));
         if (!response.ok || !result.success) {
@@ -613,7 +622,7 @@ document.getElementById('check-form').addEventListener('submit', event => {
 });
 
 const urlParams = new URLSearchParams(window.location.search);
-subdomainsCheckbox.checked = urlParams.get('subdomains') === '1';
+subdomainsCheckbox.checked = subdomainCheckEnabled && urlParams.get('subdomains') === '1';
 if (urlParams.has('domain')) {
     const initialDomain = normalizeUserDomain(urlParams.get('domain'));
     if (initialDomain) {

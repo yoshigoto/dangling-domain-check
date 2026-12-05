@@ -866,6 +866,9 @@ async function handleCheck(req, res, dependencies) {
     if (!requestedSubdomains || (req.body.ct !== undefined && typeof req.body.ct !== 'boolean')) {
         return res.status(400).json({ success: false, error: 'INVALID_SUBDOMAINS' });
     }
+    if (dependencies.subdomainCheckEnabled !== true && (req.body.ct === true || requestedSubdomains.length > 0)) {
+        return res.status(403).json({ success: false, error: 'SUBDOMAIN_CHECK_DISABLED' });
+    }
 
     const release = acquireCheckSlot(req, res);
     if (!release) return;
@@ -913,10 +916,14 @@ function createApp(dependencies = {}) {
     });
     app.use(express.json({ limit: '16kb' }));
     app.get(['/', '/en', '/en/'], (req, res) => {
-        const html = req.path.startsWith('/en')
-            ? indexHtml.replace('<html lang="ja">', '<html lang="en">')
-                .replace('<title>DNS参照先の失効・放置チェッカー</title>', '<title>DNS Reference Expiration and Abandonment Checker</title>')
-            : indexHtml;
+        const enabled = dependencies.subdomainCheckEnabled === true;
+        const language = req.path.startsWith('/en') ? 'en' : 'ja';
+        let html = indexHtml.replace('<html lang="ja">', `<html lang="${language}" data-subdomain-check-enabled="${enabled}">`)
+            .replace('id="include-subdomains-control" hidden', `id="include-subdomains-control"${enabled ? '' : ' hidden'}`)
+            .replace('id="subdomain-check-disabled-note"', `id="subdomain-check-disabled-note"${enabled ? ' hidden' : ''}`);
+        if (language === 'en') {
+            html = html.replace('<title>DNS参照先の失効・放置チェッカー</title>', '<title>DNS Reference Expiration and Abandonment Checker</title>');
+        }
         res.type('html').send(html);
     });
     app.post('/api/check', (req, res) => handleCheck(req, res, dependencies));
@@ -936,7 +943,8 @@ function startServer() {
     const port = Number(process.env.PORT) || 3004;
     const rdapEnabled = process.env.RDAP_DISABLED !== '1';
     const ctEnabled = process.env.CT_DISABLED !== '1';
-    const app = createApp({ rdapEnabled, ctEnabled });
+    const subdomainCheckEnabled = process.env.SUBDOMAIN_CHECK_ENABLED === '1';
+    const app = createApp({ rdapEnabled, ctEnabled, subdomainCheckEnabled });
     const server = app.listen(port, host, () => console.log(`Server running on http://${host}:${port}`));
     server.timeout = 120000;
     return server;

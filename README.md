@@ -58,7 +58,7 @@ NXDOMAIN は、登録されていても停止 (hold) などで DNS から除か�
 DNS には、ゾーン内の名前を一覧する方法がありません。そこで、画面の「サブドメインも調べる」(API では `ct`) を選ぶと、[Certificate Transparency](https://certificate.transparency.dev/) (CT) ログに記録された、入力したドメイン名の下の名前を集めて、それぞれの CNAME レコードを調べます。判定は、上の「サブドメインテイクオーバー」と同じです。
 
 - 名前は、まず [crt.sh](https://crt.sh/) で検索し、失敗したら [Cert Spotter](https://sslmate.com/certspotter/) の API で代替します。Cert Spotter は取得するページ数に上限があり、一部しか取得できなかった場合は不完全な結果として示します。
-- 入力したドメイン名が外部のログ検索サービスに送信されるため、リクエストで指定した場合だけ使います。サーバーで無効にする場合は `CT_DISABLED=1` を指定します。
+- 入力したドメイン名が外部のログ検索サービスに送信されるため、リクエストで指定した場合だけ使います。サブドメイン検査機能全体は既定で無効です。管理者が `SUBDOMAIN_CHECK_ENABLED=1` を指定した場合だけ、画面と API で利用できます。CT ログへの問い合わせだけを無効にする場合は `CT_DISABLED=1` を指定します。この場合も、API で直接指定した名前は検査できます。
 - 調べる名前は 100 件までです。新しい証明書の名前を優先し、超えた分は不完全な結果として示します。ワイルドカード証明書は、基底の名前 (`*.dev.example.com` なら `dev.example.com`) を調べます。
 - ゾーンの権威サーバーへ直接問い合わせるため、1 つの名前あたりの DNS メッセージは少なくて済みます。
 - 証明書が発行されていない名前は見つかりません。ワイルドカードの CNAME レコードがあるゾーンでは、同じ参照が複数の名前で見つかります。
@@ -75,11 +75,13 @@ npm install
 npm start
 ```
 
-既定では `127.0.0.1:3004` で HTTP を待ち受けます。変更する場合は `HOST` と `PORT` を指定します。RDAP の問い合わせを行わない場合は `RDAP_DISABLED=1`、CT ログの利用を無効にする場合は `CT_DISABLED=1` を指定します。
+既定では `127.0.0.1:3004` で HTTP を待ち受けます。変更する場合は `HOST` と `PORT` を指定します。RDAP の問い合わせを行わない場合は `RDAP_DISABLED=1` を指定します。サブドメイン検査を有効にする場合は `SUBDOMAIN_CHECK_ENABLED=1` を指定します。CT ログの問い合わせだけを無効にする場合は `CT_DISABLED=1` を指定します。
 
 ```sh
-HOST=127.0.0.1 PORT=3004 RDAP_DISABLED=1 npm start
+HOST=127.0.0.1 PORT=3004 SUBDOMAIN_CHECK_ENABLED=1 npm start
 ```
+
+`SUBDOMAIN_CHECK_ENABLED` が未設定または `1` 以外の場合、`ct: true` と `subdomains` を指定した API リクエストは `403 SUBDOMAIN_CHECK_DISABLED` で拒否されます。ローカル利用では必要に応じて有効にし、外部に公開する場合は、対象ドメインの権限確認を行うなど運用に応じた制限を設けてください。
 
 ブラウザーで `http://127.0.0.1:3004/` (英語版は `/en/`) にアクセスします。URL の `domain` パラメーターで調査対象を指定することもできます。
 
@@ -105,7 +107,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
   -d '{"domain":"example.com","ct":true,"subdomains":["shop.example.com"]}' http://127.0.0.1:3004/api/check
 ```
 
-応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`)、集めた参照 (`references`。参照先が存在しない CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数と CT ログの取得状況 (`subdomains`) も含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`RATE_LIMITED`、`BUSY` など) で返します。
+応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`)、集めた参照 (`references`。参照先が存在しない CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数と CT ログの取得状況 (`subdomains`) も含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`SUBDOMAIN_CHECK_DISABLED`、`RATE_LIMITED`、`BUSY` など) で返します。
 
 ## 制限
 
