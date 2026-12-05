@@ -195,6 +195,53 @@ test('CNAME の連鎖では、参照先が内部かどうかを入力したド�
     assert.equal(internal.reason, 'DANGLING_CNAME_INTERNAL');
 });
 
+test('同じゾーン内で存在しない参照先は、CNAME を含む NXDOMAIN 応答でも CNAME の参照先として扱う', async () => {
+    const aliasZone = {
+        name: 'alias-host.net', ip: '203.0.113.60',
+        records: [
+            { type: 'NS', name: 'alias-host.net', data: 'ns.alias-host.net' },
+            { type: 'CNAME', name: 'alias.alias-host.net', data: 'missing.alias-host.net' }
+        ]
+    };
+    const { dependencies } = healthyWorld({
+        wwwTarget: 'alias.alias-host.net',
+        netDelegations: { 'alias-host.net': [{ ns: 'ns.alias-host.net', ip: '203.0.113.60' }] },
+        extraZones: [aliasZone]
+    });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    const cnames = result.references.filter(reference => reference.type === 'CNAME');
+
+    assert.deepEqual(cnames.map(reference => [reference.owner, reference.value]), [
+        ['www.example.com', 'alias.alias-host.net'],
+        ['alias.alias-host.net', 'missing.alias-host.net']
+    ]);
+    assert.equal(cnames[0].targetOutcome, 'CNAME');
+    assert.equal(cnames[1].targetOutcome, 'NXDOMAIN');
+    assert.equal(cnames[1].reason, 'DANGLING_CNAME');
+    assert.equal(result.severity, 'warning');
+});
+
+test('入力した名前が同じゾーン内の存在しない名前への CNAME でも、宙に浮いた参照として検出する', async () => {
+    const { dependencies } = buildWorld({
+        comDelegations: { 'example.com': [{ ns: 'ns.example.com', ip: '198.51.100.10' }] },
+        extraZones: [{
+            name: 'example.com', ip: '198.51.100.10',
+            records: [
+                { type: 'NS', name: 'example.com', data: 'ns.example.com' },
+                { type: 'A', name: 'ns.example.com', data: '198.51.100.10' },
+                { type: 'CNAME', name: 'shop.example.com', data: 'old.example.com' }
+            ]
+        }]
+    });
+    const result = await checkDomain('shop.example.com', { ...dependencies, now: () => NOW });
+    const cname = result.references.find(reference => reference.type === 'CNAME');
+
+    assert.equal(cname.value, 'old.example.com');
+    assert.equal(cname.targetOutcome, 'NXDOMAIN');
+    assert.equal(cname.reason, 'DANGLING_CNAME_INTERNAL');
+    assert.equal(result.severity, 'caution');
+});
+
 test('CNAME の連鎖をたどり、それぞれの参照先を調べる', async () => {
     const { dependencies } = healthyWorld({
         wwwTarget: 'alias.dns-host.net',
