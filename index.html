@@ -97,6 +97,8 @@
         th { background: #f8f9fa; color: #34495e; white-space: nowrap; }
         td.mono, span.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
         td.nowrap { white-space: nowrap; word-break: normal; }
+        .domains-table .dns-column { min-width: 24ch; }
+        .domains-table .rdap-column { width: 1%; }
         ul.compact { margin: 0; padding-left: 1.2em; }
         .advice { margin-top: 6px; color: #7b241c; }
         .muted { color: #777; font-size: 13px; }
@@ -422,12 +424,12 @@ function getAdvice(domain) {
 function renderDomains(result) {
     if (!result.domains.length) return el('p', { className: 'muted' }, t.noDomains);
     const rows = result.domains.map(domain => {
-        const dnsCell = el('td', {}, t.dnsStatus[domain.dns.status] || domain.dns.status);
+        const dnsCell = el('td', { className: 'dns-column' }, t.dnsStatus[domain.dns.status] || domain.dns.status);
         if (domain.dns.nameservers?.length) {
             dnsCell.append(el('div', { className: 'muted' }, `${t.nameservers}: `,
                 el('span', { className: 'mono' }, domain.dns.nameservers.join(', '))));
         }
-        const rdapCell = el('td', { className: 'nowrap' }, t.rdapStatus[domain.rdap.status] || domain.rdap.status);
+        const rdapCell = el('td', { className: 'rdap-column' }, t.rdapStatus[domain.rdap.status] || domain.rdap.status);
         if (domain.rdap.expiration) rdapCell.append(el('div', { className: 'muted' }, `${t.expiration}: ${formatDate(domain.rdap.expiration)}`));
         if (domain.rdap.statuses?.length) rdapCell.append(el('div', { className: 'muted mono' }, domain.rdap.statuses.join(', ')));
 
@@ -447,7 +449,7 @@ function renderDomains(result) {
             detailCell
         );
     });
-    return el('div', { className: 'table-wrapper' }, el('table', {},
+    return el('div', { className: 'table-wrapper' }, el('table', { className: 'domains-table' },
         el('thead', {}, el('tr', {}, ['severity', 'domain', 'referencedBy', 'dns', 'rdap', 'detail'].map(key => el('th', {}, t.col[key])))),
         el('tbody', {}, rows)
     ));
