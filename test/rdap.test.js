@@ -30,6 +30,12 @@ const routes = {
 };
 const { fetchImpl, calls } = createFetch(routes);
 
+test('同時に届いた RDAP の問い合わせでも bootstrap の取得は 1 回だけ行う', async () => {
+    const results = await Promise.all(['registered.com', 'unregistered.net', 'example.jp'].map(domain => lookupRdap(domain, { fetchImpl })));
+    assert.deepEqual(results.map(result => result.status), ['FOUND', 'NOT_FOUND', 'UNSUPPORTED']);
+    assert.equal(calls.filter(call => call.url === BOOTSTRAP_URL).length, 1);
+});
+
 test('RDAP は bootstrap の HTTPS の URL に問い合わせ、状態と有効期限を返す', async () => {
     const result = await lookupRdap('registered.com', { fetchImpl });
     assert.deepEqual(result, {

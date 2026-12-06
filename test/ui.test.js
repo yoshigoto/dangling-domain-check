@@ -35,6 +35,8 @@ test('HTTP 検査結果は両言語で notes 配下の翻訳を使って描画�
                 httpChecksSummary: info => `${info.checked}/${info.candidates}`,
                 httpChecksSkipped: count => `${count} skipped`,
                 noHttpCandidates: isEnglish ? 'No candidates' : '対象なし',
+                fingerprintMatched: isEnglish ? 'resource missing' : 'リソースなし',
+                fingerprintNotMatched: isEnglish ? 'no match' : '該当なし',
                 httpStatus: {
                     NON_PUBLIC_ADDRESS: isEnglish ? 'Blocked address' : '非公開アドレスをブロック',
                     TIMEOUT: isEnglish ? 'Timed out' : 'タイムアウト'
@@ -43,22 +45,28 @@ test('HTTP 検査結果は両言語で notes 配下の翻訳を使って描画�
         };
 
         const successful = renderHttpChecks({
-            candidates: 1,
-            checked: 1,
+            candidates: 2,
+            checked: 2,
             skipped: 0,
             results: [{
                 name: 'www.example.com',
                 http: { status: 'RESPONSE', statusCode: 301 },
                 https: { status: 'RESPONSE', statusCode: 200 }
+            }, {
+                name: 'files.example.com',
+                http: { status: 'RESPONSE', statusCode: 404 },
+                https: { status: 'RESPONSE', statusCode: 404 },
+                fingerprint: { service: 'AWS S3', matched: true, scheme: 'http' }
             }]
         }, t, isEnglish, el);
         const successText = textContent(successful);
         assert.ok(successText.includes(t.notes.httpChecksTitle));
         assert.ok(successText.includes(t.notes.httpChecksDescription));
-        assert.ok(successText.includes('1/1'));
+        assert.ok(successText.includes('2/2'));
         assert.ok(successText.includes('www.example.com'));
         assert.ok(successText.includes('301'));
         assert.ok(successText.includes('200'));
+        assert.ok(successText.includes(`AWS S3: ${t.notes.fingerprintMatched}`));
 
         const blocked = renderHttpChecks({
             candidates: 1,
@@ -78,26 +86,64 @@ test('HTTP 検査結果は両言語で notes 配下の翻訳を使って描画�
     }
 });
 
-test('部分的な委任先の失敗と未確認の NS 名を両言語の概要に表示する', () => {
+const delegationSource = ['nameserverStatusText', 'renderDelegations']
+    .map(name => html.match(new RegExp(`^function ${name}\\([\\s\\S]*?^\\}`, 'm'))?.[0]);
+assert.ok(delegationSource.every(Boolean));
+const renderDelegations = new Function('result', 't', 'el', 'badge', 'renderDetails', `
+    ${delegationSource.join('\n')}
+    return renderDelegations(result);
+`);
+
+test('サブゾーンの委任は判定の重い順に、ネームサーバーごとの状態と対処を描画する', () => {
+    const t = {
+        delegationsTitle: 'Delegated subzones',
+        col: { severity: 'Result', zone: 'Zone', nameservers: 'Name servers', detail: 'Details' },
+        nsCheckStatus: { OK: 'OK', LAME: 'Not authoritative' },
+        zoneReasons: { ZONE_PARTIALLY_LAME: 'partially lame' },
+        zoneAdvice: { ZONE_PARTIALLY_LAME: 'remove it' }
+    };
+    const badge = severity => el('span', {}, `[${severity}]`);
+    const renderDetails = (reasons, advice) => el('ul', {}, reasons, advice);
+    const rendered = renderDelegations({
+        delegations: [
+            { zone: 'ok.example.com', nameservers: ['ns.a.net'], nameserverChecks: [{ nsName: 'ns.a.net', status: 'OK' }] },
+            {
+                zone: 'dev.example.com', nameservers: ['ns.a.net', 'ns.b.net'], severity: 'warning', reason: 'ZONE_PARTIALLY_LAME',
+                nameserverChecks: [{ nsName: 'ns.a.net', status: 'OK' }, { nsName: 'ns.b.net', status: 'LAME', error: 'REFUSED' }]
+            }
+        ]
+    }, t, el, badge, renderDetails);
+    const text = textContent(rendered);
+
+    assert.ok(text.indexOf('dev.example.com') < text.indexOf('ok.example.com'));
+    assert.ok(text.includes('ns.b.net: Not authoritative (REFUSED)'));
+    assert.ok(text.includes('partially lame'));
+    assert.ok(text.includes('remove it'));
+    assert.ok(text.includes('[ok]'));
+    assert.deepEqual(renderDelegations({ delegations: [] }, t, el, badge, renderDetails), []);
+});
+
+test('親の NS ごとの状態と未確認を両言語の概要に表示する', () => {
     const messagesSource = html.match(/const MESSAGES = ([\s\S]*?);\nconst t =/)?.[1];
-    const summarySource = html.match(/^function renderSummary\(result\) \{([\s\S]*?)^\}/m)?.[1];
-    assert.ok(messagesSource);
-    assert.ok(summarySource);
+    const summarySource = html.match(/^function renderSummary\(result\) \{[\s\S]*?^\}/m)?.[0];
+    const statusSource = html.match(/^function nameserverStatusText\(server\) \{[\s\S]*?^\}/m)?.[0];
+    assert.ok(messagesSource && summarySource && statusSource);
     const messages = new Function(`return (${messagesSource});`)();
     for (const language of ['ja', 'en']) {
         const t = messages[language];
         const renderSummary = new Function('result', 't', 'el', 'badge', `
-            function renderSummary(result) {${summarySource}}
+            ${statusSource}
+            ${summarySource}
             return renderSummary(result);
         `);
         const result = {
-            severity: 'warning', target: 'example.com', incomplete: true,
+            severity: 'caution', target: 'example.com', incomplete: true,
             zone: {
-                apex: 'example.com', childStatus: 'ANSWER', reason: 'ZONE_LAME',
+                apex: 'example.com', childStatus: 'ANSWER', reason: 'ZONE_NS_UNREACHABLE',
                 nameserverChecks: [
-                    { name: 'ns1.example.com', status: 'AUTHORITATIVE', error: null },
-                    { name: 'ns2.example.com', status: 'NO_AUTHORITY', error: 'TIMEOUT' },
-                    { name: 'ns3.example.com', status: 'UNKNOWN', error: 'SERVER_ATTEMPT_LIMIT' }
+                    { side: 'PARENT', nsName: 'ns1.example.com', status: 'OK' },
+                    { side: 'PARENT', nsName: 'ns2.example.com', status: 'UNREACHABLE', error: 'TIMEOUT' },
+                    { side: 'PARENT', nsName: 'ns3.example.com', status: 'UNKNOWN', error: 'NAMESERVER_LIMIT' }
                 ]
             }
         };
@@ -109,8 +155,9 @@ test('部分的な委任先の失敗と未確認の NS 名を両言語の概要�
         const text = textContent(renderSummary(result, t, element, severity => severity));
         assert.ok(text.includes(t.notes.incomplete));
         assert.ok(text.includes('ns1.example.com'));
-        assert.ok(text.includes('ns2.example.com: TIMEOUT'));
+        assert.ok(text.includes('ns2.example.com'));
+        assert.ok(text.includes('TIMEOUT'));
         assert.ok(text.includes('ns3.example.com'));
-        assert.ok(text.includes(language === 'ja' ? '未確認' : 'not checked'));
+        assert.ok(text.includes(t.nsCheckStatus.UNKNOWN));
     }
 });
