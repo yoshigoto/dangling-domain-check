@@ -235,7 +235,7 @@ test('親の NS ごとの状態と未確認を両言語の概要に表示する'
         const affectedNameservers = relatedNote.children.find(child => child.attributes?.className === 'note-target');
         assert.equal(parentNote.children[0], t.notes.nameserverChecks(parentNote.children[1].children[0]).description);
         assert.equal(relatedNote.attributes.className, 'note-related');
-        assert.equal(relatedNote.children[0], t.notes.zoneNameservers('example.com', t.zoneReasons.ZONE_NS_UNREACHABLE, '').description);
+        assert.equal(relatedNote.children[0], t.notes.zoneNameservers(t.zoneReasons.ZONE_NS_UNREACHABLE, '').description);
         assert.ok(affectedNameservers.children[0].includes('ns-child.example.com'));
         assert.ok(!affectedNameservers.children[0].includes('ns2.example.com'));
         assert.ok(text.includes(t.notes.incomplete));

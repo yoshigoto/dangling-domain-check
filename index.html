@@ -273,8 +273,8 @@ const MESSAGES = {
             childStatus: (apex, status) => ({ description: `権威サーバーから NS レコードを取得できませんでした (${status})。`, target: apex }),
             zoneLame: (apex, status) => ({ description: `親ゾーンから委任されていますが、委任先のネームサーバーが権威を持って応答しませんでした (${status})。DNS 事業者側でゾーンが削除されている場合、第三者が同じ名前のゾーンを作成して乗っ取れる可能性があります。不要な委任は親ゾーンから削除してください。一時的な通信障害の可能性もあります。`, target: apex }),
             rdapDisabled: 'このサーバーでは RDAP の確認を無効にしています。',
-            zoneNameservers: (apex, reason, servers) => ({
-                description: `${apex}: ${reason}`,
+            zoneNameservers: (reason, servers) => ({
+                description: reason,
                 target: servers ? `子ゾーン側の問題のあるネームサーバー: ${servers}` : null
             }),
             nameserverChecks: servers => ({ description: '親ゾーンの委任先:', target: servers }),
@@ -419,8 +419,8 @@ const MESSAGES = {
             childStatus: (apex, status) => ({ description: `Could not get NS records from the authoritative name servers (${status}).`, target: apex }),
             zoneLame: (apex, status) => ({ description: `Delegated by its parent zone, but the delegated name servers did not respond authoritatively (${status}). If the zone was deleted at the DNS provider, a third party may be able to create a zone with the same name and take it over. Remove unneeded delegations from the parent zone. A temporary network failure is also possible.`, target: apex }),
             rdapDisabled: 'RDAP lookups are disabled on this server.',
-            zoneNameservers: (apex, reason, servers) => ({
-                description: `${apex}: ${reason}`,
+            zoneNameservers: (reason, servers) => ({
+                description: reason,
                 target: servers ? `Problematic child-side name servers: ${servers}` : null
             }),
             nameserverChecks: servers => ({ description: 'Parent-side name servers:', target: servers }),
@@ -555,7 +555,7 @@ function renderSummary(result) {
         const failed = (result.zone.nameserverChecks || []).filter(server =>
             server.status !== 'OK' && server.status !== 'UNKNOWN' && !parentServerNames.has(server.nsName)
         );
-        const zoneNote = t.notes.zoneNameservers(result.zone.apex, t.zoneReasons[zoneReason], failed.map(nameserverStatusText).join(', '));
+        const zoneNote = t.notes.zoneNameservers(t.zoneReasons[zoneReason], failed.map(nameserverStatusText).join(', '));
         if (parentServersNote) notes.push({ ...parentServersNote, related: zoneNote });
         else notes.push(zoneNote);
     } else {
