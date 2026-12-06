@@ -630,7 +630,7 @@ test('指定したサブドメインの CNAME をたどり、宙に浮いた参�
     assert.ok(!world.queries.some(query => query.startsWith('198.41.0.4|') && /(shop|app|blog|plain|missing)\.example\.com/.test(query)));
 });
 
-test('HTTP 検査は許可された入力ドメイン内の CNAME 参照元だけを確認し、判定は変えない', async () => {
+test('HTTP 検査は許可された入力ドメイン内の CNAME 参照元だけを確認し、本文で判別できるサービスでなければ判定は変えない', async () => {
     const world = healthyWorld();
     const checkedNames = [];
     const result = await checkDomain('example.com', {
@@ -658,6 +658,48 @@ test('HTTP 検査は許可された入力ドメイン内の CNAME 参照元だ�
     assert.equal(result.httpChecks.checked, 1);
     assert.equal(result.severity, 'ok');
     assert.equal(result.incomplete, false);
+});
+
+test('HTTP 検査で、削除されたリソースを示す本文が返った CNAME はテイクオーバー可能として危険とする', async () => {
+    const world = healthyWorld({
+        exampleRecords: [
+            { type: 'CNAME', name: 'files.example.com', data: 'files.example.com.s3.amazonaws.com' },
+            { type: 'CNAME', name: 'blog.example.com', data: 'cdn.dns-host.net' }
+        ]
+    });
+    const requests = [];
+    const result = await checkDomain('example.com', {
+        ...world.dependencies,
+        requestedSubdomains: ['files.example.com', 'blog.example.com'],
+        httpCheck: true,
+        httpCheckEnabled: true,
+        httpCheckAllowedDomains: ['example.com'],
+        lookupHttpAddresses: async () => [{ address: '8.8.8.8', family: 4 }],
+        requestHttpStatus: async (hostname, scheme, _address, _signal, dependencies) => {
+            requests.push(`${hostname} ${scheme} ${dependencies.httpReadBody === true ? 'GET' : 'HEAD'}`);
+            if (hostname === 'files.example.com' && scheme === 'http') {
+                return { status: 'RESPONSE', statusCode: 404, body: '<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>' };
+            }
+            if (scheme === 'https' && hostname === 'files.example.com') return { status: 'ERROR', error: 'CONNECTION_ERROR' };
+            return { status: 'RESPONSE', statusCode: 200, body: 'ok' };
+        },
+        now: () => NOW
+    });
+
+    assert.deepEqual(requests.sort(), [
+        'blog.example.com http HEAD', 'blog.example.com https HEAD',
+        'files.example.com http GET', 'files.example.com https GET',
+        'www.example.com http HEAD', 'www.example.com https HEAD'
+    ]);
+    const files = result.httpChecks.results.find(item => item.name === 'files.example.com');
+    assert.deepEqual(files.fingerprint, { service: 'AWS S3', matched: true, scheme: 'http' });
+    assert.equal(files.http.body, undefined);
+    const reference = result.references.find(item => item.type === 'CNAME' && item.owner === 'files.example.com');
+    assert.equal(reference.severity, 'danger');
+    assert.equal(reference.reason, 'TAKEOVER_FINGERPRINT');
+    assert.equal(reference.service, 'AWS S3');
+    assert.equal(result.severity, 'danger');
+    assert.equal(result.httpChecks.results.find(item => item.name === 'blog.example.com').fingerprint, undefined);
 });
 
 test('HTTP 検査は一度に確認する CNAME 参照元を10件までに制限する', async () => {

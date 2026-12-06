@@ -127,7 +127,7 @@
                 <button id="start-btn" class="btn-main" type="submit">調査スタート</button>
             </div>
             <label class="checkbox-label" id="include-subdomains-control" hidden><input type="checkbox" id="include-subdomains"><span id="include-subdomains-label">サブドメインも調べる (Certificate Transparency ログからサブドメインを集め、その CNAME レコードも調べます。入力したドメイン名が外部のログ検索サービスに送信され、時間がかかります)</span></label>
-            <label class="checkbox-label" id="include-http-check-control" hidden><input type="checkbox" id="include-http-check"><span id="include-http-check-label">HTTP/HTTPS の応答状態も確認する (CNAME の参照元に HEAD リクエストを送り、応答コードだけを表示します。本文やテイクオーバー可能性は判定しません。管理者が許可したドメインだけが対象です)</span></label>
+            <label class="checkbox-label" id="include-http-check-control" hidden><input type="checkbox" id="include-http-check"><span id="include-http-check-label">HTTP/HTTPS の応答状態も確認する (CNAME の参照元にリクエストを送り、応答コードを表示します。S3 や Bitbucket など本文で判別できるサービスを参照している場合は、本文からテイクオーバー可能性も判定します。管理者が許可したドメインだけが対象です)</span></label>
         </div>
     </form>
 
@@ -143,8 +143,8 @@
         <li>NXDOMAIN でも、登録の停止 (hold) などで DNS から除かれているだけの場合があります。判定は「可能性」を示すもので、登録できるかどうかはレジストラで確認してください。</li>
         <li>「サブドメインも調べる」を選ぶと、Certificate Transparency ログ (crt.sh、取得できない場合は Cert Spotter) に記録された、入力したドメイン名の下の名前 (最大 100 件) の CNAME レコードも調べます。証明書が発行されていない名前は見つかりません。</li>
         <li>入力したドメイン名のゾーンと、名前解決の途中で見つかったサブゾーン (例: dev.example.com) の委任について、委任先のネームサーバーを 1 台ずつ確認します。権威を持って応答しないネームサーバーが 1 台でもあれば、ゾーンを乗っ取られるおそれがあるため「警告」とします。</li>
-        <li>CNAME レコードの参照先のドメイン名が存在しない (NXDOMAIN) 場合は、サブドメインテイクオーバーの可能性として示します。削除したリソースの名前を第三者が作り直せると知られているサービス (Microsoft Azure、AWS Elastic Beanstalk、Discourse) は「危険」とします。HTTP/HTTPS 検査は応答コードのみを示し、テイクオーバー可能性は判定しません。</li>
-        <li>HTTP/HTTPS 検査を有効にすると、管理者が許可したドメイン内で見つかった CNAME 参照元に HEAD リクエストを送ります。本文やリダイレクト先は取得しません。www 以外のサブドメインは、そのドメイン名を入力するか、「サブドメインも調べる」を使ってください。</li>
+        <li>CNAME レコードの参照先のドメイン名が存在しない (NXDOMAIN) 場合は、サブドメインテイクオーバーの可能性として示します。削除したリソースの名前を第三者が作り直せると知られているサービス (Microsoft Azure、AWS Elastic Beanstalk、Discourse) は「危険」とします。HTTP/HTTPS 検査を有効にすると、AWS S3、Bitbucket、Ghost など、リソースを削除すると特有の本文を返すサービスを参照している CNAME は、本文からテイクオーバー可能性を判定し、当てはまれば「危険」とします。</li>
+        <li>HTTP/HTTPS 検査を有効にすると、管理者が許可したドメイン内で見つかった CNAME 参照元に HEAD リクエストを送ります。本文で判別できるサービスを参照している場合だけ GET リクエストで本文の先頭 64 KiB を読みます。リダイレクトはたどりません。www 以外のサブドメインは、そのドメイン名を入力するか、「サブドメインも調べる」を使ってください。</li>
     </ul>
 </div>
 
@@ -186,14 +186,16 @@ const MESSAGES = {
         adviceLabel: '対処方法:',
         zoneApex: 'ゾーン名',
         zoneApexUnknown: '(特定できず)',
-        danglingTitle: '参照先が存在しない CNAME レコード (サブドメインテイクオーバー)',
+        danglingTitle: '参照先が存在しない・削除された CNAME レコード (サブドメインテイクオーバー)',
         cnameReasons: {
             TAKEOVER_SERVICE: '参照先のサービスのリソースが削除され、名前が存在しません (NXDOMAIN)。このサービスでは、第三者が同じ名前のリソースを作成して、このサブドメインを乗っ取れることが知られています。',
+            TAKEOVER_FINGERPRINT: '参照先のサービスが、リソースが存在しないことを示す応答を返しました。第三者が同じ名前のリソースを作成して、このサブドメインを乗っ取れるおそれがあります。',
             DANGLING_CNAME: '参照先の名前が存在しません (NXDOMAIN)。参照先のサービスによっては、第三者が同じ名前を取得して、このサブドメインを乗っ取れます。',
             DANGLING_CNAME_INTERNAL: '参照先の名前が存在しません (NXDOMAIN)。同じドメイン内の名前のため第三者に乗っ取られるおそれは低いですが、名前解決は失敗します。'
         },
         cnameAdvice: {
             TAKEOVER_SERVICE: 'すぐに CNAME レコードを削除してください。サービスを使い続ける場合は、同じ名前のリソースを作成し直してください。',
+            TAKEOVER_FINGERPRINT: 'すぐに CNAME レコードを削除してください。サービスを使い続ける場合は、同じ名前のリソースを作成し直してください。',
             DANGLING_CNAME: '使っていない場合は、CNAME レコードを削除してください。',
             DANGLING_CNAME_INTERNAL: '不要な場合は、CNAME レコードを削除してください。'
         },
@@ -274,7 +276,9 @@ const MESSAGES = {
             ctPartial: 'CT ログの一部しか取得できなかったため、見つからないサブドメインがあります。',
             ctError: detail => `CT ログを取得できなかったため、サブドメインを調べられませんでした (${detail || '-'})。`,
             ctDisabled: 'このサーバーでは CT ログの利用を無効にしています。',
-            httpChecksDescription: '応答コードだけを取得します。本文は取得せず、テイクオーバー可能性も判定しません。',
+            httpChecksDescription: '応答コードを取得します。本文で判別できるサービスを参照している場合は、本文からテイクオーバー可能性も判定します (本文は表示しません)。',
+            fingerprintMatched: 'リソースなし (危険)',
+            fingerprintNotMatched: '該当なし',
             httpChecksSummary: info => `HTTP/HTTPS: ${info.checked}/${info.candidates} 件の CNAME 参照元で両方の応答を取得しました。`,
             httpChecksSkipped: count => `上限のため ${count} 件の CNAME 参照元は確認していません。`,
             httpChecksTitle: 'HTTP/HTTPS の応答状態',
@@ -315,14 +319,16 @@ const MESSAGES = {
         adviceLabel: 'Recommended action:',
         zoneApex: 'Zone',
         zoneApexUnknown: '(not identified)',
-        danglingTitle: 'CNAME records with missing targets (subdomain takeover)',
+        danglingTitle: 'CNAME records with missing or deleted targets (subdomain takeover)',
         cnameReasons: {
             TAKEOVER_SERVICE: 'The resource at the referenced service has been deleted, and the name does not exist (NXDOMAIN). This service is known to let a third party create a resource with the same name and take over this subdomain.',
+            TAKEOVER_FINGERPRINT: 'The referenced service returned a response indicating that the resource does not exist. A third party may be able to create a resource with the same name and take over this subdomain.',
             DANGLING_CNAME: 'The target name does not exist (NXDOMAIN). Depending on the service, a third party may be able to claim the same name and take over this subdomain.',
             DANGLING_CNAME_INTERNAL: 'The target name does not exist (NXDOMAIN). It is in the same domain, so a takeover by a third party is unlikely, but name resolution fails.'
         },
         cnameAdvice: {
             TAKEOVER_SERVICE: 'Delete the CNAME record immediately. If you still use the service, recreate the resource with the same name.',
+            TAKEOVER_FINGERPRINT: 'Delete the CNAME record immediately. If you still use the service, recreate the resource with the same name.',
             DANGLING_CNAME: 'If you no longer use it, delete the CNAME record.',
             DANGLING_CNAME_INTERNAL: 'If you no longer need it, delete the CNAME record.'
         },
@@ -403,7 +409,9 @@ const MESSAGES = {
             ctPartial: 'Only part of the CT log could be retrieved, so some subdomains may not be found.',
             ctError: detail => `Could not retrieve the CT log, so subdomains were not checked (${detail || '-'}).`,
             ctDisabled: 'CT log lookups are disabled on this server.',
-            httpChecksDescription: 'Only status codes are retrieved. Response bodies are not fetched, and takeover possibility is not assessed.',
+            httpChecksDescription: 'Status codes are retrieved. For CNAMEs pointing to services identifiable by the response body, takeover possibility is also assessed from the body (the body is not shown).',
+            fingerprintMatched: 'resource missing (Danger)',
+            fingerprintNotMatched: 'no match',
             httpChecksSummary: info => `HTTP/HTTPS: received both responses for ${info.checked} of ${info.candidates} CNAME owners.`,
             httpChecksSkipped: count => `${count} CNAME owner(s) were not checked because the limit was exceeded.`,
             httpChecksTitle: 'HTTP/HTTPS response status',
@@ -441,7 +449,7 @@ if (isEnglish) {
         'lead': 'Checks whether the domain names referenced by NS and CNAME records have expired and can be registered by anyone, and whether CNAME records still point to deleted cloud resources (subdomain takeover). Both can let a third party take over name resolution.',
         'domain-label': 'Domain name to check',
         'include-subdomains-label': 'Also check subdomains (collects subdomains from Certificate Transparency logs and checks their CNAME records too. The input domain name is sent to external log search services, and the check takes longer)',
-        'include-http-check-label': 'Also check HTTP/HTTPS response status (sends HEAD requests to CNAME owner names and displays status codes only. No response body or takeover possibility is assessed. Only administrator-allowlisted domains are checked)',
+        'include-http-check-label': 'Also check HTTP/HTTPS response status (sends requests to CNAME owner names and displays status codes. For services identifiable by the response body, such as S3 and Bitbucket, takeover possibility is also assessed from the body. Only administrator-allowlisted domains are checked)',
         'start-btn': 'Start check',
         'initial-prompt': 'Enter a domain name and start the check.',
         'about-title': 'How it works',
@@ -458,8 +466,8 @@ if (isEnglish) {
         'NXDOMAIN can also mean that the domain is registered but removed from DNS, for example because it is on hold. The results show possibilities; check with a registrar whether a domain can actually be registered.',
         'With "Also check subdomains", the CNAME records of the names under the input domain recorded in Certificate Transparency logs (crt.sh, or Cert Spotter if crt.sh is unavailable) are checked too, up to 100 names. Names without an issued certificate are not found.',
         'For the zone of the input name and for subzones found while resolving names (for example, dev.example.com), each delegated name server is checked individually. If even one name server does not respond authoritatively, the result is Warning because the zone may be taken over.',
-        'If the target name of a CNAME does not exist (NXDOMAIN), it is shown as a possible subdomain takeover. Services known to let a third party recreate a deleted resource name (Microsoft Azure, AWS Elastic Beanstalk, Discourse) are rated Danger. The optional HTTP/HTTPS check only reports response status and does not assess takeover possibility.',
-        'When enabled, the HTTP/HTTPS check sends HEAD requests to CNAME owner names within domains allowlisted by the administrator. It does not retrieve response bodies or follow redirects. To check a subdomain other than www, enter that name or use "Also check subdomains".'
+        'If the target name of a CNAME does not exist (NXDOMAIN), it is shown as a possible subdomain takeover. Services known to let a third party recreate a deleted resource name (Microsoft Azure, AWS Elastic Beanstalk, Discourse) are rated Danger. With the optional HTTP/HTTPS check, CNAMEs that point to services returning a distinctive body for deleted resources (such as AWS S3, Bitbucket and Ghost) are assessed from the response body and rated Danger if it matches.',
+        'When enabled, the HTTP/HTTPS check sends HEAD requests to CNAME owner names within domains allowlisted by the administrator. Only for CNAMEs pointing to services identifiable by the response body, it sends GET requests and reads the first 64 KiB of the body. It does not follow redirects. To check a subdomain other than www, enter that name or use "Also check subdomains".'
     ];
     document.getElementById('about-list').replaceChildren(...aboutItems.map(text => el('li', {}, text)));
 }
@@ -546,7 +554,10 @@ function renderHttpChecks(info) {
     const rows = info.results.map(result => el('tr', {},
         el('td', { className: 'mono' }, result.name),
         el('td', {}, statusText(result.http)),
-        el('td', {}, statusText(result.https))
+        el('td', {}, statusText(result.https)),
+        el('td', {}, result.fingerprint
+            ? `${result.fingerprint.service}: ${result.fingerprint.matched ? t.notes.fingerprintMatched : t.notes.fingerprintNotMatched}`
+            : '-')
     ));
     return [
         el('h3', {}, t.notes.httpChecksTitle),
@@ -557,7 +568,8 @@ function renderHttpChecks(info) {
             el('thead', {}, el('tr', {}, [
                 isEnglish ? 'CNAME owner' : 'CNAME の参照元',
                 'HTTP',
-                'HTTPS'
+                'HTTPS',
+                isEnglish ? 'Takeover check' : 'テイクオーバー判定'
             ].map(label => el('th', {}, label)))),
             el('tbody', {}, rows)
         )) : el('p', { className: 'muted' }, t.notes.noHttpCandidates)

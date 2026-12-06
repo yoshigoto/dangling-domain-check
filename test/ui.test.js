@@ -35,6 +35,8 @@ test('HTTP 検査結果は両言語で notes 配下の翻訳を使って描画�
                 httpChecksSummary: info => `${info.checked}/${info.candidates}`,
                 httpChecksSkipped: count => `${count} skipped`,
                 noHttpCandidates: isEnglish ? 'No candidates' : '対象なし',
+                fingerprintMatched: isEnglish ? 'resource missing' : 'リソースなし',
+                fingerprintNotMatched: isEnglish ? 'no match' : '該当なし',
                 httpStatus: {
                     NON_PUBLIC_ADDRESS: isEnglish ? 'Blocked address' : '非公開アドレスをブロック',
                     TIMEOUT: isEnglish ? 'Timed out' : 'タイムアウト'
@@ -43,22 +45,28 @@ test('HTTP 検査結果は両言語で notes 配下の翻訳を使って描画�
         };
 
         const successful = renderHttpChecks({
-            candidates: 1,
-            checked: 1,
+            candidates: 2,
+            checked: 2,
             skipped: 0,
             results: [{
                 name: 'www.example.com',
                 http: { status: 'RESPONSE', statusCode: 301 },
                 https: { status: 'RESPONSE', statusCode: 200 }
+            }, {
+                name: 'files.example.com',
+                http: { status: 'RESPONSE', statusCode: 404 },
+                https: { status: 'RESPONSE', statusCode: 404 },
+                fingerprint: { service: 'AWS S3', matched: true, scheme: 'http' }
             }]
         }, t, isEnglish, el);
         const successText = textContent(successful);
         assert.ok(successText.includes(t.notes.httpChecksTitle));
         assert.ok(successText.includes(t.notes.httpChecksDescription));
-        assert.ok(successText.includes('1/1'));
+        assert.ok(successText.includes('2/2'));
         assert.ok(successText.includes('www.example.com'));
         assert.ok(successText.includes('301'));
         assert.ok(successText.includes('200'));
+        assert.ok(successText.includes(`AWS S3: ${t.notes.fingerprintMatched}`));
 
         const blocked = renderHttpChecks({
             candidates: 1,

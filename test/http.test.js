@@ -4,7 +4,7 @@ import net from 'node:net';
 import { once } from 'node:events';
 import test from 'node:test';
 
-import { probeHttpHostname, requestHttpStatus } from '../dangling-domain-check.js';
+import { findHttpFingerprint, probeHttpHostname, requestHttpStatus } from '../dangling-domain-check.js';
 
 test('HTTP 検査は解決結果に非公開アドレスが混じる場合、接続せずブロックする', async () => {
     let requestCount = 0;
@@ -160,6 +160,42 @@ test('HTTP 検査は HEAD だけを送り、リダイレクトを追わずステ
         );
         assert.deepEqual(result, { status: 'RESPONSE', statusCode: 302 });
         assert.deepEqual(requests, [{ method: 'HEAD', path: '/' }]);
+    } finally {
+        await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+});
+
+test('HTTP 検査はテイクオーバーの判別時だけ GET で本文の先頭を読み、本文は結果に含めない', async () => {
+    const requests = [];
+    const server = http.createServer((request, response) => {
+        requests.push(request.method);
+        response.writeHead(404, { 'Content-Type': 'text/html' });
+        response.write('<p>Repository not found</p>');
+        response.end('x'.repeat(200 * 1024));
+    }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+
+    try {
+        const status = await requestHttpStatus('allowed.example.com', 'http', { address: '127.0.0.1', family: 4 }, undefined,
+            { httpPorts: { http: server.address().port }, httpReadBody: true });
+        assert.equal(status.statusCode, 404);
+        assert.equal(Buffer.byteLength(status.body), 64 * 1024);
+
+        const fingerprint = findHttpFingerprint('team.bitbucket.io');
+        const result = await probeHttpHostname('allowed.example.com', {
+            lookupHttpAddresses: async () => [{ address: '8.8.8.8', family: 4 }],
+            requestHttpStatus: (hostname, scheme, _address, signal, dependencies) => scheme === 'http'
+                ? requestHttpStatus(hostname, scheme, { address: '127.0.0.1', family: 4 }, signal,
+                    { ...dependencies, httpPorts: { http: server.address().port } })
+                : { status: 'ERROR', error: 'CONNECTION_ERROR' }
+        }, undefined, fingerprint);
+        assert.deepEqual(result, {
+            name: 'allowed.example.com',
+            http: { status: 'RESPONSE', statusCode: 404 },
+            https: { status: 'ERROR', error: 'CONNECTION_ERROR' },
+            fingerprint: { service: 'Bitbucket', matched: true, scheme: 'http' }
+        });
+        assert.deepEqual(requests, ['GET', 'GET']);
     } finally {
         await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     }

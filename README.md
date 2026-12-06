@@ -69,9 +69,15 @@ NXDOMAIN は、登録されていても停止 (hold) などで DNS から除か�
 
 対象のサービスは [can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) の情報のうち、NXDOMAIN で判別できるものを参考にしています。
 
-判定は DNS だけで行い、HTTP の応答内容は確認しません。そのため、存在しない名前にもワイルドカードで応答するサービス (Amazon S3、GitHub Pages、Heroku など) のリソースの放置は検出できません。また、既定で調べる CNAME レコードは入力したドメイン名と `www.` 付きのドメイン名だけです。他のサブドメインは、次の「サブドメインを調べる」を使うか、そのドメイン名を入力して調べてください。
+DNS だけでは、存在しない名前にもワイルドカードで応答するサービス (Amazon S3、Bitbucket、GitHub Pages、Heroku など) のリソースの放置は検出できません。このうち、リソースが存在しないときに特有の本文を返すサービスは、次の HTTP 検査で判定できます。また、既定で調べる CNAME レコードは入力したドメイン名と `www.` 付きのドメイン名だけです。他のサブドメインは、次の「サブドメインを調べる」を使うか、そのドメイン名を入力して調べてください。
 
-管理者が HTTP 検査を有効にした場合は、既に見つかった CNAME の参照元ホスト名に HTTP/HTTPS の `HEAD /` を送り、応答コードだけを表示できます。応答本文は取得せず、サービス固有の判定やテイクオーバー可能性の判定は行いません。許可ドメイン内の名前だけが対象で、DNS 解決結果に非公開アドレスが含まれる場合は接続をブロックします。リダイレクトも追いません。この情報だけでリソースの取得可能性を判断しないでください。
+管理者が HTTP 検査を有効にした場合は、既に見つかった CNAME の参照元ホスト名に HTTP/HTTPS の `HEAD /` を送り、応答コードを表示できます。CNAME の連鎖の参照先が、次のサービスの名前である場合は、代わりに `GET /` を送って本文の先頭 64 KiB を読み、リソースが存在しないことを示す本文 (例: S3 の `The specified bucket does not exist`) が返れば、その CNAME レコードを「危険」(理由 `TAKEOVER_FINGERPRINT`) とします。本文は API の応答に含めません。
+
+AWS S3 (`s3.amazonaws.com` と `s3-website-*` などのリージョン別の名前)、Agile CRM、Airee.ru、Anima、Bitbucket、Gemfury、Ghost、HatenaBlog、Help Juice、Help Scout、JetBrains YouTrack、Ngrok、Readme.io、Strikingly、Surge.sh、SurveySparrow、Uberflip、Uptimerobot、WordPress.com、Worksites
+
+対象のサービスと本文は、can-i-take-over-xyz の [fingerprints.json](https://github.com/EdOverflow/can-i-take-over-xyz/blob/5bd4e12837911c8475486f1da922c9b9c706e632/fingerprints.json) で "Vulnerable" とされ、CNAME の参照先と本文の両方で判別できるものです。応答コードだけで判別するサービスや、参照先の名前が決まっていないサービス (Pantheon、Read the Docs など) は対象外です。サービス側の仕様変更で本文が変わると検出できなくなるため、一致しないことは安全を意味しません。
+
+許可ドメイン内の名前だけが対象で、DNS 解決結果に非公開アドレスが含まれる場合は接続をブロックします。リダイレクトは追わず、HTTPS では証明書を検証します。
 
 ### サブドメインを調べる
 
@@ -109,7 +115,7 @@ HTTP/HTTPS の応答状態を確認する場合は、`HTTP_CHECK_ENABLED=1` と�
 HTTP_CHECK_ENABLED=1 HTTP_CHECK_ALLOWED_DOMAINS=example.com npm start
 ```
 
-API では `http: true` を指定した場合だけ検査します。HTTP 検査は DNS/RDAP の重大度を変更せず、HTTP と HTTPS の応答コードを補足情報として返します。外部公開する場合は、許可リストに管理対象ドメインだけを設定し、必要に応じて認証もリバースプロキシ側で設定してください。
+API では `http: true` を指定した場合だけ検査します。HTTP と HTTPS の応答コードを返し、本文で判別できるサービスでリソースが存在しない場合は、その CNAME レコードと全体の判定を「危険」にします。外部公開する場合は、許可リストに管理対象ドメインだけを設定し、必要に応じて認証もリバースプロキシ側で設定してください。
 
 ブラウザーで `http://127.0.0.1:3004/` (英語版は `/en/`) にアクセスします。URL の `domain` パラメーターで調査対象を指定することもできます。
 
@@ -135,7 +141,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
   -d '{"domain":"example.com","ct":true,"subdomains":["shop.example.com"],"http":true}' http://127.0.0.1:3004/api/check
 ```
 
-応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`。ネームサーバーごとの確認結果 `nameserverChecks` を含みます)、サブゾーンの委任の確認結果 (`delegations`)、MX / TXT レコードの取得に失敗した名前と SPF の上限に達したかどうか (`mail`)、集めた参照 (`references`。参照先が存在しない CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数、DNS 問い合わせに失敗した名前 (`failed`)、CT ログの取得状況 (`subdomains`) も含まれます。`http: true` の場合は、CNAME 参照元の HTTP/HTTPS 状態 (`httpChecks`) も含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`SUBDOMAIN_CHECK_DISABLED`、`HTTP_CHECK_DISABLED`、`HTTP_CHECK_NOT_ALLOWED`、`RATE_LIMITED`、`BUSY` など) で返します。
+応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`。ネームサーバーごとの確認結果 `nameserverChecks` を含みます)、サブゾーンの委任の確認結果 (`delegations`)、MX / TXT レコードの取得に失敗した名前と SPF の上限に達したかどうか (`mail`)、集めた参照 (`references`。参照先が存在しない・削除された CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数、DNS 問い合わせに失敗した名前 (`failed`)、CT ログの取得状況 (`subdomains`) も含まれます。`http: true` の場合は、CNAME 参照元の HTTP/HTTPS 状態 (`httpChecks`。本文で判別した場合は `fingerprint` に `service`、`matched`、`scheme` が付きます) も含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`SUBDOMAIN_CHECK_DISABLED`、`HTTP_CHECK_DISABLED`、`HTTP_CHECK_NOT_ALLOWED`、`RATE_LIMITED`、`BUSY` など) で返します。
 
 ## 制限
 
@@ -144,7 +150,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
 - 1 クライアントあたり 1 分間に 6 回まで、同時に 1 件まで検査できます。サーバー全体では同時に 4 件までです。
 - RDAP は bootstrap に登録された HTTPS の URL だけに問い合わせ、リダイレクトはたどりません。応答は 512 KiB まで、タイムアウトは 8 秒です。結果は 1 時間 (失敗は 1 分) キャッシュします。
 - CT ログの検索は、1 つのサービスあたり 15 秒、応答は 8 MiB までで、リダイレクトはたどりません。結果は 1 時間 (失敗は 1 分) キャッシュします。
-- HTTP 検査は許可ドメイン内で見つかった CNAME 参照元の名前に限り、最大 10 件を調べます。HTTP/HTTPS ごとに 4 秒で打ち切り、`HEAD /` の応答コードだけを取得します。本文は取得せず、リダイレクトをたどりません。DNS 解決結果を接続先に固定し、全アドレスが公開アドレスでなければ接続しません。
+- HTTP 検査は許可ドメイン内で見つかった CNAME 参照元の名前に限り、最大 10 件を調べます。HTTP/HTTPS ごとに 4 秒で打ち切り、`HEAD /` の応答コードを取得します。本文で判別できるサービスを参照している場合だけ `GET /` で本文の先頭 64 KiB を読みます。リダイレクトはたどりません。DNS 解決結果を接続先に固定し、全アドレスが公開アドレスでなければ接続しません。
 - API の JSON リクエスト本文は 32 KiB までです。
 - SPF の `include:` と `redirect=` は 10 回までたどります。上限に達した場合や、MX / TXT レコードを取得できなかった場合は結果が不完全であることを表示します。
 - SRV レコードは、サービス名 (`_sip._tcp` など) を知らないと問い合わせられないため対象外です。

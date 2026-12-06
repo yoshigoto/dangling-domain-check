@@ -40,6 +40,8 @@ const MAX_HTTP_CHECK_NAMES = 10;
 const HTTP_CHECK_CONCURRENCY = 2;
 const HTTP_LOOKUP_TIMEOUT_MS = 4000;
 const HTTP_REQUEST_TIMEOUT_MS = 4000;
+// テイクオーバーの判別のために読む応答本文の上限。
+const HTTP_FINGERPRINT_BODY_BYTES = 64 * 1024;
 // ipaddr.js 1.9.1 は一部の非グローバル到達可能な特殊用途範囲を unicast とするため、明示的に除外する。
 const NON_GLOBAL_HTTP_ADDRESS_RANGES = [
     '198.18.0.0/15',
@@ -108,6 +110,41 @@ const TAKEOVER_NXDOMAIN_SERVICES = [
     },
     { service: 'AWS Elastic Beanstalk', suffixes: ['elasticbeanstalk.com'] },
     { service: 'Discourse', suffixes: ['trydiscourse.com'] }
+];
+
+// CNAME の参照先のサービスで、リソースが削除されたときに返す本文から、第三者が同じ名前のリソースを作り直せると判断できるもの。
+// can-i-take-over-xyz (https://github.com/EdOverflow/can-i-take-over-xyz, CC BY 4.0) の fingerprints.json
+// (commit 5bd4e12837911c8475486f1da922c9b9c706e632) で "Vulnerable" とされ、CNAME の参照先と本文の両方で判別できるものに限る。
+const APOSTROPHE = "(?:'|&#39;|&#x27;|&rsquo;|\u2019)";
+const TAKEOVER_HTTP_FINGERPRINTS = [
+    {
+        service: 'AWS S3',
+        hostPattern: /(?:^|\.)s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com(?:\.cn)?$/,
+        bodyPattern: /The specified bucket does not exist|<Code>NoSuchBucket<\/Code>/
+    },
+    { service: 'Agile CRM', suffixes: ['agilecrm.com'], bodyPattern: /Sorry, this page is no longer available\./ },
+    { service: 'Airee.ru', suffixes: ['airee.ru'], bodyPattern: /Ошибка 402\. Сервис Айри\.рф не оплачен/ },
+    { service: 'Anima', suffixes: ['animaapp.io'], bodyPattern: /The page you were looking for does not exist\./ },
+    { service: 'Bitbucket', suffixes: ['bitbucket.io'], bodyPattern: /Repository not found/ },
+    { service: 'Gemfury', suffixes: ['furyns.com'], bodyPattern: /404: This page could not be found\./ },
+    { service: 'Ghost', suffixes: ['ghost.io'], bodyPattern: /Site unavailable\.|Failed to resolve DNS path for this host/ },
+    { service: 'HatenaBlog', suffixes: ['hatenablog.com'], bodyPattern: /404 Blog is not found/ },
+    { service: 'Help Juice', suffixes: ['helpjuice.com'], bodyPattern: new RegExp(`We could not find what you${APOSTROPHE}re looking for\\.`) },
+    { service: 'Help Scout', suffixes: ['helpscoutdocs.com'], bodyPattern: /No settings were found for this company:/ },
+    { service: 'JetBrains YouTrack', suffixes: ['youtrack.cloud'], bodyPattern: /is not a registered InCloud YouTrack/ },
+    { service: 'Ngrok', suffixes: ['ngrok.io'], bodyPattern: /Tunnel \S+\.ngrok\.io not found/ },
+    { service: 'Readme.io', suffixes: ['readme.io'], bodyPattern: /The creators of this project are still working on making everything perfect!/ },
+    { service: 'Strikingly', suffixes: ['s.strikinglydns.com'], bodyPattern: /PAGE NOT FOUND\./ },
+    { service: 'Surge.sh', suffixes: ['surge.sh'], bodyPattern: /project not found/ },
+    { service: 'SurveySparrow', suffixes: ['surveysparrow.com'], bodyPattern: /Account not found\./ },
+    { service: 'Uberflip', suffixes: ['read.uberflip.com'], bodyPattern: new RegExp(`The URL you${APOSTROPHE}ve accessed does not provide a hub\\.`) },
+    { service: 'Uptimerobot', suffixes: ['stats.uptimerobot.com'], bodyPattern: /page not found/ },
+    { service: 'WordPress.com', suffixes: ['wordpress.com'], bodyPattern: /Do you want to register [^<\s]*\.wordpress\.com\?/ },
+    {
+        service: 'Worksites',
+        suffixes: ['worksites.net'],
+        bodyPattern: new RegExp(`Hello! Sorry, but the website you${APOSTROPHE}re looking for doesn${APOSTROPHE}t exist\\.`)
+    }
 ];
 
 const indexHtml = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
@@ -198,6 +235,7 @@ function requestHttpStatus(hostname, scheme, address, signal, dependencies = {})
     const client = scheme === 'https' ? https : http;
     const port = dependencies.httpPorts?.[scheme] || (scheme === 'https' ? 443 : 80);
     const timeoutMs = dependencies.httpRequestTimeoutMs ?? HTTP_REQUEST_TIMEOUT_MS;
+    const readBody = dependencies.httpReadBody === true;
     const pinnedLookup = (_requestedHostname, options, callback) => {
         const result = { address: address.address, family: address.family || isIP(address.address) };
         if (options?.all) callback(null, [result]);
@@ -219,14 +257,34 @@ function requestHttpStatus(hostname, scheme, address, signal, dependencies = {})
                 hostname,
                 port,
                 path: '/',
-                method: 'HEAD',
+                method: readBody ? 'GET' : 'HEAD',
+                headers: readBody ? { Accept: 'text/html,*/*', 'Accept-Encoding': 'identity' } : {},
                 agent: false,
                 signal,
                 lookup: pinnedLookup
             }, response => {
                 const statusCode = response.statusCode;
-                response.destroy();
-                finish({ status: 'RESPONSE', statusCode });
+                if (!readBody) {
+                    response.destroy();
+                    finish({ status: 'RESPONSE', statusCode });
+                    return;
+                }
+                // テイクオーバーの判別に使う先頭部分だけを読み、残りは読まずに接続を閉じる。
+                const chunks = [];
+                let length = 0;
+                const done = () => {
+                    response.destroy();
+                    finish({ status: 'RESPONSE', statusCode, body: Buffer.concat(chunks).toString('utf8') });
+                };
+                response.on('data', chunk => {
+                    const remaining = HTTP_FINGERPRINT_BODY_BYTES - length;
+                    chunks.push(chunk.subarray(0, remaining));
+                    length += Math.min(chunk.length, remaining);
+                    if (length >= HTTP_FINGERPRINT_BODY_BYTES) done();
+                });
+                response.once('end', done);
+                response.once('aborted', done);
+                response.once('error', done);
             });
         } catch (error) {
             finish({ status: 'ERROR', error: httpError(error, signal) });
@@ -273,7 +331,20 @@ async function requestHttpStatusWithFallback(hostname, scheme, addresses, signal
     return lastResult || { status: 'ERROR', error: 'CONNECTION_ERROR' };
 }
 
-async function probeHttpHostname(hostname, dependencies, signal) {
+// fingerprint を指定した場合は、本文を取得して、削除されたリソースを示す応答かどうかを調べる。本文は結果に含めない。
+async function probeHttpHostname(hostname, dependencies, signal, fingerprint = null) {
+    const result = await probeHttpHostnameStatus(hostname, dependencies, signal, fingerprint);
+    const strip = ({ body, ...status }) => status;
+    const output = { name: hostname, http: strip(result.http), https: strip(result.https) };
+    if (fingerprint) {
+        const scheme = ['https', 'http'].find(item =>
+            typeof result[item].body === 'string' && fingerprint.bodyPattern.test(result[item].body));
+        output.fingerprint = { service: fingerprint.service, matched: Boolean(scheme), ...(scheme ? { scheme } : {}) };
+    }
+    return output;
+}
+
+async function probeHttpHostnameStatus(hostname, dependencies, signal, fingerprint) {
     if (signal?.aborted) {
         const status = { status: 'ERROR', error: 'ABORTED' };
         return { name: hostname, http: status, https: status };
@@ -301,8 +372,9 @@ async function probeHttpHostname(hostname, dependencies, signal) {
         const status = { status: 'ERROR', error: 'ABORTED' };
         return { name: hostname, http: status, https: status };
     }
+    const requestDependencies = fingerprint ? { ...dependencies, httpReadBody: true } : dependencies;
     const [httpStatus, httpsStatus] = await Promise.all(['http', 'https'].map(scheme =>
-        requestHttpStatusWithFallback(hostname, scheme, addresses, signal, dependencies)
+        requestHttpStatusWithFallback(hostname, scheme, addresses, signal, requestDependencies)
     ));
     return { name: hostname, http: httpStatus, https: httpsStatus };
 }
@@ -1120,14 +1192,42 @@ async function runWithConcurrency(items, limit, worker) {
     return results;
 }
 
+function findHttpFingerprint(hostname) {
+    const name = normalizeDnsName(hostname);
+    return TAKEOVER_HTTP_FINGERPRINTS.find(({ hostPattern, suffixes }) =>
+        hostPattern ? hostPattern.test(name) : suffixes.some(suffix => isSubdomainOrEqual(name, suffix))) || null;
+}
+
+// CNAME の連鎖をたどり、本文で判別できるサービスを参照している CNAME レコードを探す。
+function findFingerprintReference(owner, references) {
+    const visited = new Set();
+    let current = owner;
+    while (!visited.has(current)) {
+        visited.add(current);
+        const reference = references.find(item => item.type === 'CNAME' && item.owner === current);
+        if (!reference) return null;
+        const fingerprint = findHttpFingerprint(reference.value);
+        if (fingerprint) return { reference, fingerprint };
+        current = reference.value;
+    }
+    return null;
+}
+
 async function checkHttpOwners(target, references, dependencies, signal) {
     const candidates = [...new Set(references
         .filter(reference => reference.type === 'CNAME' && isSubdomainOrEqual(reference.owner, target))
         .map(reference => reference.owner))];
     const selected = candidates.slice(0, MAX_HTTP_CHECK_NAMES);
     const probe = dependencies.probeHttpHostname || probeHttpHostname;
-    const results = await runWithConcurrency(selected, HTTP_CHECK_CONCURRENCY, name =>
-        probe(name, dependencies, signal));
+    const results = await runWithConcurrency(selected, HTTP_CHECK_CONCURRENCY, async name => {
+        const match = findFingerprintReference(name, references);
+        const result = await probe(name, dependencies, signal, match?.fingerprint || null);
+        // 削除されたリソースを示す本文が返った場合は、第三者が同じ名前のリソースを作成できる。
+        if (match && result.fingerprint?.matched) {
+            Object.assign(match.reference, { severity: 'danger', reason: 'TAKEOVER_FINGERPRINT', service: match.fingerprint.service });
+        }
+        return result;
+    });
     const failed = results
         .filter(result => result.http.status !== 'RESPONSE' || result.https.status !== 'RESPONSE')
         .map(({ name, http, https: httpsStatus }) => ({
@@ -1450,6 +1550,7 @@ export {
     evaluateCnameReference,
     evaluateZone,
     evaluateDomain,
+    findHttpFingerprint,
     findTakeoverService,
     getRegistrableDomain,
     lookupCt,
