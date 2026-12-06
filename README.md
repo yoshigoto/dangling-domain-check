@@ -169,7 +169,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
   -d '{"domain":"example.com","ct":true,"subdomains":["shop.example.com"],"http":true}' http://127.0.0.1:3004/api/check
 ```
 
-応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`。ネームサーバーごとの確認結果 `nameserverChecks` を含みます)、サブゾーンの委任の確認結果 (`delegations`)、MX / TXT レコードの取得に失敗した名前と SPF の上限に達したかどうか (`mail`)、集めた参照 (`references`。参照先が存在しない・削除された CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数、DNS 問い合わせに失敗した名前 (`failed`)、CT ログの取得状況 (`subdomains`) も含まれます。`http: true` の場合は、CNAME 参照元の HTTP/HTTPS 状態 (`httpChecks`。本文で判別した場合は `fingerprint` に `service`、`matched`、`scheme` が付きます) も含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`SUBDOMAIN_CHECK_DISABLED`、`HTTP_CHECK_DISABLED`、`HTTP_CHECK_NOT_ALLOWED`、`RATE_LIMITED`、`BUSY` など) で返します。
+応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`。ネームサーバーごとの確認結果 `nameserverChecks` を含みます)、入力した名前と既定の `www` の CNAME 連鎖の確認結果 (`cnameChecks`。失敗した名前と理由 `failed` を含みます)、サブゾーンの委任の確認結果 (`delegations`)、MX / TXT レコードの取得に失敗した名前と SPF の上限に達したかどうか (`mail`)、集めた参照 (`references`。参照先が存在しない・削除された CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数、DNS 問い合わせに失敗した名前 (`failed`)、CT ログの取得状況 (`subdomains`) も含まれます。`http: true` の場合は、CNAME 参照元の HTTP/HTTPS 状態 (`httpChecks`。本文で判別した場合は `fingerprint` に `service`、`matched`、`scheme` が付きます) も含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`SUBDOMAIN_CHECK_DISABLED`、`HTTP_CHECK_DISABLED`、`HTTP_CHECK_NOT_ALLOWED`、`RATE_LIMITED`、`BUSY` など) で返します。
 
 ## 制限
 

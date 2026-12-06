@@ -272,6 +272,7 @@ const MESSAGES = {
             delegationsSkipped: count => `調べるサブゾーンの数の上限を超えたため、${count} 件の委任は調べていません。`,
             mailFailed: names => `次のレコードを取得できませんでした: ${names.join(', ')}`,
             spfLookupLimit: 'SPF の include / redirect が 10 回を超えたため、それ以降はたどっていません。',
+            cnameChecksFailed: failures => `CNAME の状態を確認できなかった名前: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
             subdomains: info => `サブドメイン: ${info.candidates} 件の名前のうち ${info.checked} 件の CNAME レコードを調べました${info.ct.source ? ` (CT ログ: ${info.ct.source})` : ''}。`,
             subdomainsFailed: failures => `DNS の状態を確認できなかった名前: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
             subdomainsSkipped: count => `調べるサブドメインの数の上限を超えたため、${count} 件は調べていません。`,
@@ -407,6 +408,7 @@ const MESSAGES = {
             delegationsSkipped: count => `${count} subzone delegation(s) were not checked because the limit was exceeded.`,
             mailFailed: names => `Could not retrieve these records: ${names.join(', ')}`,
             spfLookupLimit: 'SPF include / redirect references were followed up to 10 lookups; the rest were not checked.',
+            cnameChecksFailed: failures => `Could not determine CNAME status for: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
             subdomains: info => `Subdomains: checked the CNAME records of ${info.checked} of ${info.candidates} names${info.ct.source ? ` (CT log: ${info.ct.source})` : ''}.`,
             subdomainsFailed: failures => `Could not determine DNS status for: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
             subdomainsSkipped: count => `${count} subdomain(s) were not checked because the limit on the number of subdomains was exceeded.`,
@@ -539,6 +541,7 @@ function renderSummary(result) {
     if (result.aborted) notes.push(t.notes.aborted);
     if (result.skippedDomains?.length) notes.push(t.notes.skipped + result.skippedDomains.join(', '));
     if (result.rdapEnabled === false) notes.push(t.notes.rdapDisabled);
+    if (result.cnameChecks?.failed?.length) notes.push(t.notes.cnameChecksFailed(result.cnameChecks.failed));
     if (result.subdomains) {
         const info = result.subdomains;
         if (info.ct.status === 'ERROR') notes.push(t.notes.ctError(info.ct.detail));
