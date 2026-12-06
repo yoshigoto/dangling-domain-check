@@ -106,6 +106,8 @@
         .advice { margin-top: 6px; color: #7b241c; }
         .muted { color: #777; font-size: 13px; }
         .notes { color: #555; font-size: 13px; line-height: 1.7; }
+        .note-target { margin-left: 1.5em; }
+        .note-related { margin-left: 1.5em; }
         .site-footer { text-align: center; color: #888; font-size: 13px; margin-top: 24px; line-height: 1.7; }
         .site-footer a { color: #888; }
     </style>
@@ -263,24 +265,24 @@ const MESSAGES = {
         },
         targetOutcomeUnknown: '確認できず',
         notes: {
-            incomplete: '未確認の項目があるため、結果は不完全です。',
+            incomplete: '一部の確認は完了していません。',
             registrationIncomplete: '登録状態を確認できていないドメイン名があります。「正常」は確認できた範囲で問題が見つからなかったことを示し、登録状態や安全性を保証しません。',
             queryLimit: 'DNS メッセージ送信数の上限に達しました。',
             aborted: '制限時間内に完了しませんでした。',
-            skipped: '調べるドメイン名の数の上限を超えたため、次のドメイン名は調べていません: ',
-            childStatus: (apex, status) => `${apex} の権威サーバーから NS レコードを取得できませんでした (${status})。`,
-            zoneLame: (apex, status) => `${apex} は親ゾーンから委任されていますが、委任先のネームサーバーが権威を持って応答しませんでした (${status})。DNS 事業者側でゾーンが削除されている場合、第三者が同じ名前のゾーンを作成して乗っ取れる可能性があります。不要な委任は親ゾーンから削除してください。一時的な通信障害の可能性もあります。`,
+            skipped: domains => ({ description: '調べるドメイン名の数の上限を超えたため、次のドメイン名は調べていません:', target: domains.join(', ') }),
+            childStatus: (apex, status) => ({ description: `権威サーバーから NS レコードを取得できませんでした (${status})。`, target: apex }),
+            zoneLame: (apex, status) => ({ description: `親ゾーンから委任されていますが、委任先のネームサーバーが権威を持って応答しませんでした (${status})。DNS 事業者側でゾーンが削除されている場合、第三者が同じ名前のゾーンを作成して乗っ取れる可能性があります。不要な委任は親ゾーンから削除してください。一時的な通信障害の可能性もあります。`, target: apex }),
             rdapDisabled: 'このサーバーでは RDAP の確認を無効にしています。',
-            zoneNameservers: (apex, reason, servers) => `${apex}: ${reason} 問題のあるネームサーバー: ${servers}`,
-            nameserverChecks: servers => `親ゾーンの委任先: ${servers}`,
+            zoneNameservers: (apex, reason, servers) => ({ description: `${apex}: ${reason}`, target: `問題のあるネームサーバー: ${servers}` }),
+            nameserverChecks: servers => ({ description: '親ゾーンの委任先:', target: servers }),
             delegationsSkipped: count => `調べるサブゾーンの数の上限を超えたため、${count} 件の委任は調べていません。`,
-            mailFailed: names => `次のレコードを取得できませんでした: ${names.join(', ')}`,
+            mailFailed: names => ({ description: '次のレコードを取得できませんでした。', target: names.join(', ') }),
             spfLookupLimit: 'SPF の include / redirect が 10 回を超えたため、それ以降はたどっていません。',
-            cnameChecksFailed: failures => `CNAME の状態を確認できなかった名前: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
+            cnameChecksFailed: failures => ({ description: 'CNAME の状態を確認できなかった名前:', target: failures.map(({ name, error }) => `${name} (${error})`).join(', ') }),
             zoneLookupFailed: error => `入力した名前のゾーンを特定するための DNS 問い合わせに失敗しました (${error})。`,
-            cnameChecksSkipped: names => `入力した名前がゾーン頂点か確認できなかったため、次の名前は調べていません: ${names.join(', ')}`,
+            cnameChecksSkipped: names => ({ description: '入力した名前がゾーン頂点か確認できなかったため、次の名前は調べていません:', target: names.join(', ') }),
             subdomains: info => `サブドメイン: ${info.candidates} 件の名前のうち ${info.checked} 件の CNAME レコードを調べました${info.ct.source ? ` (CT ログ: ${info.ct.source})` : ''}。`,
-            subdomainsFailed: failures => `DNS の状態を確認できなかった名前: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
+            subdomainsFailed: failures => ({ description: 'DNS の状態を確認できなかった名前:', target: failures.map(({ name, error }) => `${name} (${error})`).join(', ') }),
             subdomainsSkipped: count => `調べるサブドメインの数の上限を超えたため、${count} 件は調べていません。`,
             ctPartial: 'CT ログの一部しか取得できなかったため、見つからないサブドメインがあります。',
             ctError: detail => `CT ログを取得できなかったため、サブドメインを調べられませんでした (${detail || '-'})。`,
@@ -406,24 +408,24 @@ const MESSAGES = {
         },
         targetOutcomeUnknown: 'Unknown',
         notes: {
-            incomplete: 'Some items were not checked. The results are incomplete.',
+            incomplete: 'Some checks were not completed.',
             registrationIncomplete: 'Registration status could not be confirmed for some domains. OK means no problems were found in the completed checks; it does not guarantee registration status or safety.',
             queryLimit: 'The DNS message limit was reached.',
             aborted: 'The check did not finish within the time limit.',
-            skipped: 'The domain limit was exceeded, so these domains were not checked: ',
-            childStatus: (apex, status) => `Could not get NS records from the name servers of ${apex} (${status}).`,
-            zoneLame: (apex, status) => `${apex} is delegated by its parent zone, but the delegated name servers did not respond authoritatively (${status}). If the zone was deleted at the DNS provider, a third party may be able to create a zone with the same name and take it over. Remove unneeded delegations from the parent zone. A temporary network failure is also possible.`,
+            skipped: domains => ({ description: 'The domain limit was exceeded, so these domains were not checked:', target: domains.join(', ') }),
+            childStatus: (apex, status) => ({ description: `Could not get NS records from the authoritative name servers (${status}).`, target: apex }),
+            zoneLame: (apex, status) => ({ description: `Delegated by its parent zone, but the delegated name servers did not respond authoritatively (${status}). If the zone was deleted at the DNS provider, a third party may be able to create a zone with the same name and take it over. Remove unneeded delegations from the parent zone. A temporary network failure is also possible.`, target: apex }),
             rdapDisabled: 'RDAP lookups are disabled on this server.',
-            zoneNameservers: (apex, reason, servers) => `${apex}: ${reason} Affected name servers: ${servers}`,
-            nameserverChecks: servers => `Parent-side name servers: ${servers}`,
+            zoneNameservers: (apex, reason, servers) => ({ description: `${apex}: ${reason}`, target: `Affected name servers: ${servers}` }),
+            nameserverChecks: servers => ({ description: 'Parent-side name servers:', target: servers }),
             delegationsSkipped: count => `${count} subzone delegation(s) were not checked because the limit was exceeded.`,
-            mailFailed: names => `Could not retrieve these records: ${names.join(', ')}`,
+            mailFailed: names => ({ description: 'Could not retrieve these records:', target: names.join(', ') }),
             spfLookupLimit: 'SPF include / redirect references were followed up to 10 lookups; the rest were not checked.',
-            cnameChecksFailed: failures => `Could not determine CNAME status for: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
+            cnameChecksFailed: failures => ({ description: 'Could not determine CNAME status for:', target: failures.map(({ name, error }) => `${name} (${error})`).join(', ') }),
             zoneLookupFailed: error => `The DNS query to identify the target's zone failed (${error}).`,
-            cnameChecksSkipped: names => `The target could not be confirmed as a zone apex, so these names were not checked: ${names.join(', ')}`,
+            cnameChecksSkipped: names => ({ description: 'The target could not be confirmed as a zone apex, so these names were not checked:', target: names.join(', ') }),
             subdomains: info => `Subdomains: checked the CNAME records of ${info.checked} of ${info.candidates} names${info.ct.source ? ` (CT log: ${info.ct.source})` : ''}.`,
-            subdomainsFailed: failures => `Could not determine DNS status for: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
+            subdomainsFailed: failures => ({ description: 'Could not determine DNS status for:', target: failures.map(({ name, error }) => `${name} (${error})`).join(', ') }),
             subdomainsSkipped: count => `${count} subdomain(s) were not checked because the limit on the number of subdomains was exceeded.`,
             ctPartial: 'Only part of the CT log could be retrieved, so some subdomains may not be found.',
             ctError: detail => `Could not retrieve the CT log, so subdomains were not checked (${detail || '-'}).`,
@@ -538,15 +540,22 @@ function renderSummary(result) {
     );
     const notes = [];
     const zoneReason = result.zone?.reason;
+    const parentServers = (result.zone?.nameserverChecks || []).filter(server => server.side === 'PARENT');
+    const parentServersNote = parentServers.length
+        ? t.notes.nameserverChecks(parentServers.map(nameserverStatusText).join(', '))
+        : null;
     if (result.zone?.apex && (zoneReason === 'ZONE_PARTIALLY_LAME' || zoneReason === 'ZONE_NS_UNREACHABLE')) {
         const failed = (result.zone.nameserverChecks || []).filter(server => server.status !== 'OK' && server.status !== 'UNKNOWN');
-        notes.push(t.notes.zoneNameservers(result.zone.apex, t.zoneReasons[zoneReason], failed.map(nameserverStatusText).join(', ')));
-    } else if (result.zone?.apex && result.zone.childStatus && result.zone.childStatus !== 'ANSWER') {
-        const note = zoneReason === 'ZONE_LAME' ? t.notes.zoneLame : t.notes.childStatus;
-        notes.push(note(result.zone.apex, result.zone.childStatus));
+        const zoneNote = t.notes.zoneNameservers(result.zone.apex, t.zoneReasons[zoneReason], failed.map(nameserverStatusText).join(', '));
+        if (parentServersNote) notes.push({ ...parentServersNote, related: zoneNote });
+        else notes.push(zoneNote);
+    } else {
+        if (result.zone?.apex && result.zone.childStatus && result.zone.childStatus !== 'ANSWER') {
+            const note = zoneReason === 'ZONE_LAME' ? t.notes.zoneLame : t.notes.childStatus;
+            notes.push(note(result.zone.apex, result.zone.childStatus));
+        }
+        if (parentServersNote) notes.push(parentServersNote);
     }
-    const parentServers = (result.zone?.nameserverChecks || []).filter(server => server.side === 'PARENT');
-    if (parentServers.length) notes.push(t.notes.nameserverChecks(parentServers.map(nameserverStatusText).join(', ')));
     if (result.skippedDelegations > 0) notes.push(t.notes.delegationsSkipped(result.skippedDelegations));
     if (result.mail?.failed?.length) notes.push(t.notes.mailFailed(result.mail.failed.map(item => `${item.name} (${item.type})`)));
     if (result.mail?.spfLookupLimitReached) notes.push(t.notes.spfLookupLimit);
@@ -554,7 +563,7 @@ function renderSummary(result) {
     if (result.registrationIncomplete) notes.push(t.notes.registrationIncomplete);
     if (result.queryLimitExceeded) notes.push(t.notes.queryLimit);
     if (result.aborted) notes.push(t.notes.aborted);
-    if (result.skippedDomains?.length) notes.push(t.notes.skipped + result.skippedDomains.join(', '));
+    if (result.skippedDomains?.length) notes.push(t.notes.skipped(result.skippedDomains));
     if (result.rdapEnabled === false) notes.push(t.notes.rdapDisabled);
     if (result.zone?.targetOutcome === 'ERROR') notes.push(t.notes.zoneLookupFailed(result.zone.targetError || 'ERROR'));
     if (result.cnameChecks?.failed?.length) notes.push(t.notes.cnameChecksFailed(result.cnameChecks.failed));
@@ -568,7 +577,16 @@ function renderSummary(result) {
         if (info.ct.partial) notes.push(t.notes.ctPartial);
         if (info.skipped > 0) notes.push(t.notes.subdomainsSkipped(info.skipped));
     }
-    if (notes.length) summary.append(el('ul', { className: 'compact notes' }, notes.map(note => el('li', {}, note))));
+    if (notes.length) summary.append(el('ul', { className: 'compact notes' }, notes.map(note => el('li', {},
+        typeof note === 'string' ? note : [
+            note.description,
+            el('div', { className: 'note-target' }, note.target),
+            note.related ? el('div', { className: 'note-related' },
+                note.related.description,
+                el('div', { className: 'note-target' }, note.related.target)
+            ) : null
+        ]
+    ))));
     return summary;
 }
 

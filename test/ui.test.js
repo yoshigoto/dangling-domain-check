@@ -226,7 +226,14 @@ test('親の NS ごとの状態と未確認を両言語の概要に表示する'
             node.append = child => node.children.push(child);
             return node;
         };
-        const text = textContent(renderSummary(result, t, element, severity => severity));
+        const summary = renderSummary(result, t, element, severity => severity);
+        const text = textContent(summary);
+        const notes = summary.children.find(child => child.attributes.className === 'compact notes');
+        const parentNote = notes.children[0];
+        const relatedNote = parentNote.children[2];
+        assert.equal(parentNote.children[0], t.notes.nameserverChecks(parentNote.children[1].children[0]).description);
+        assert.equal(relatedNote.attributes.className, 'note-related');
+        assert.equal(relatedNote.children[0], t.notes.zoneNameservers('example.com', t.zoneReasons.ZONE_NS_UNREACHABLE, '').description);
         assert.ok(text.includes(t.notes.incomplete));
         assert.ok(text.includes('ns1.example.com'));
         assert.ok(text.includes('ns2.example.com'));
@@ -259,6 +266,7 @@ test('既定の CNAME 確認失敗は両言語の概要に名前と理由を表�
             target: 'example.com',
             incomplete: true,
             registrationIncomplete: true,
+            skippedDomains: ['other.example.com'],
             zone: { targetOutcome: 'ERROR', targetError: 'TIMEOUT' },
             cnameChecks: { failed: [{ name: 'www.example.com', error: 'TIMEOUT' }], skipped: [{ name: 'www.example.com', reason: 'ZONE_UNKNOWN' }] }
         }, t, element, severity => severity));
@@ -267,7 +275,41 @@ test('既定の CNAME 確認失敗は両言語の概要に名前と理由を表�
         assert.ok(text.includes('www.example.com'));
         assert.ok(text.includes('TIMEOUT'));
         assert.ok(text.includes(t.notes.zoneLookupFailed('TIMEOUT')));
-        assert.ok(text.includes(t.notes.cnameChecksSkipped(['www.example.com'])));
+        const skipped = t.notes.cnameChecksSkipped(['www.example.com']);
+        assert.ok(text.includes(skipped.description));
+        assert.ok(text.includes(skipped.target));
+        const skippedDomains = t.notes.skipped(['other.example.com']);
+        assert.ok(text.includes(skippedDomains.description));
+        assert.ok(text.includes(skippedDomains.target));
+    }
+});
+
+test('異常メモは説明とインデントした対象を別々に表示する', () => {
+    const messagesSource = html.match(/const MESSAGES = ([\s\S]*?);\nconst t =/)?.[1];
+    const summarySource = html.match(/^function renderSummary\(result\) \{[\s\S]*?^\}/m)?.[0];
+    assert.ok(messagesSource && summarySource);
+    const messages = new Function(`return (${messagesSource});`)();
+    for (const language of ['ja', 'en']) {
+        const t = messages[language];
+        const renderSummary = new Function('result', 't', 'el', 'badge', `
+            ${summarySource}
+            return renderSummary(result);
+        `);
+        const element = (tag, attributes, ...children) => {
+            const node = el(tag, attributes, ...children);
+            node.append = child => node.children.push(child);
+            return node;
+        };
+        const summary = renderSummary({
+            severity: 'warning',
+            target: 'example.com',
+            zone: { apex: 'example.com', reason: 'ZONE_LAME', childStatus: 'TIMEOUT' }
+        }, t, element, severity => severity);
+        const notes = summary.children.find(child => child.attributes.className === 'compact notes');
+        const [description, target] = notes.children[0].children;
+        assert.equal(description, t.notes.zoneLame('example.com', 'TIMEOUT').description);
+        assert.equal(target.attributes.className, 'note-target');
+        assert.equal(target.children[0], 'example.com');
     }
 });
 
