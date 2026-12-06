@@ -221,7 +221,7 @@ const MESSAGES = {
         refType: { TARGET: '入力した名前', NS_PARENT: 'NS (親ゾーン側)', NS_CHILD: 'NS (子ゾーン側)', NS_SUBZONE: 'NS (サブゾーンの委任)', CNAME: 'CNAME', MX: 'MX', SPF: 'SPF', DMARC: 'DMARC (報告先)' },
         dnsStatus: {
             DELEGATED: '委任あり', NXDOMAIN: '存在しない (NXDOMAIN)', NOT_DELEGATED: '委任なし',
-            LAME: '委任先を確認できず', UNKNOWN: '確認できず'
+            LAME: '委任先を確認できず', UNKNOWN: '確認できず', TLD_NOT_FOUND: 'TLD が存在しない'
         },
         rdapStatus: { FOUND: '登録あり', NOT_FOUND: '登録なし', UNSUPPORTED: 'RDAP 未対応', ERROR: '取得失敗', DISABLED: '無効' },
         expiration: '有効期限',
@@ -231,6 +231,7 @@ const MESSAGES = {
             NOT_REGISTERED: 'DNS では存在せず (NXDOMAIN)、RDAP でも登録が見つかりません。第三者が登録できる可能性が高い状態です。',
             NXDOMAIN: 'レジストリの権威サーバーが NXDOMAIN を返しました。RDAP で確認できないため断定はできませんが、第三者が登録できる可能性があります。',
             NXDOMAIN_BUT_REGISTERED: 'RDAP では登録されていますが、DNS には存在しません (NXDOMAIN)。登録の停止 (hold) や失効手続き中の可能性があります。',
+            TLD_NOT_FOUND: 'ルートゾーンに TLD が存在しないため、このドメイン名は登録できず、名前解決もできません。ドメイン名の誤り (タイプミスなど) の可能性があります。',
             NOT_DELEGATED: 'ドメイン名は存在しますが、NS レコードによる委任がありません。',
             LAME: '親ゾーンから委任されていますが、委任先を確認できませんでした。lame delegation や一時的な通信障害などの可能性があります。',
             DNS_UNKNOWN: 'DNS の問い合わせに失敗したため、状態を確認できませんでした。',
@@ -354,7 +355,7 @@ const MESSAGES = {
         refType: { TARGET: 'Input name', NS_PARENT: 'NS (parent side)', NS_CHILD: 'NS (child side)', NS_SUBZONE: 'NS (subzone delegation)', CNAME: 'CNAME', MX: 'MX', SPF: 'SPF', DMARC: 'DMARC (report address)' },
         dnsStatus: {
             DELEGATED: 'Delegated', NXDOMAIN: 'Does not exist (NXDOMAIN)', NOT_DELEGATED: 'Not delegated',
-            LAME: 'Delegated servers could not be checked', UNKNOWN: 'Unknown'
+            LAME: 'Delegated servers could not be checked', UNKNOWN: 'Unknown', TLD_NOT_FOUND: 'TLD does not exist'
         },
         rdapStatus: { FOUND: 'Registered', NOT_FOUND: 'Not found', UNSUPPORTED: 'No RDAP service', ERROR: 'Lookup failed', DISABLED: 'Disabled' },
         expiration: 'Expires',
@@ -364,6 +365,7 @@ const MESSAGES = {
             NOT_REGISTERED: 'The domain does not exist in DNS (NXDOMAIN) and RDAP has no registration. It is likely available for anyone to register.',
             NXDOMAIN: 'The registry name servers returned NXDOMAIN. RDAP could not confirm it, but the domain may be available for anyone to register.',
             NXDOMAIN_BUT_REGISTERED: 'RDAP shows a registration, but the domain does not exist in DNS (NXDOMAIN). It may be on hold or in the deletion process.',
+            TLD_NOT_FOUND: 'The TLD does not exist in the root zone, so this domain cannot be registered or resolved. The name may contain a typo.',
             NOT_DELEGATED: 'The name exists but is not delegated with NS records.',
             LAME: 'The parent zone delegates the domain, but the delegated name servers could not be checked. This may indicate a lame delegation or a temporary communication failure.',
             DNS_UNKNOWN: 'DNS queries failed, so the status could not be determined.',
@@ -578,7 +580,7 @@ function renderHttpChecks(info) {
 
 // 参照先が使えない (使えなくなる) 状態なら参照を外す対処を、期限が近いだけなら更新の確認を示す。
 const BROKEN_REASONS = [
-    'NOT_REGISTERED', 'NXDOMAIN', 'NXDOMAIN_BUT_REGISTERED', 'NOT_DELEGATED', 'LAME',
+    'NOT_REGISTERED', 'NXDOMAIN', 'NXDOMAIN_BUT_REGISTERED', 'TLD_NOT_FOUND', 'NOT_DELEGATED', 'LAME',
     'RDAP_PENDING_DELETE', 'RDAP_REDEMPTION_PERIOD', 'RDAP_HOLD'
 ];
 function getAdvice(domain) {

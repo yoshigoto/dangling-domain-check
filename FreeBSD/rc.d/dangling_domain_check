@@ -3,6 +3,17 @@
 # PROVIDE: dangling_domain_check
 # REQUIRE: NETWORKING
 # KEYWORD: shutdown
+#
+# Add the following lines to /etc/rc.conf to enable dangling_domain_check:
+#
+# dangling_domain_check_enable="YES"
+# dangling_domain_check_env="HOST=127.0.0.1 PORT=3004"
+#
+# dangling_domain_check_env:     Environment variables (PORT, HOST, RDAP_DISABLED, etc.)
+# dangling_domain_check_chdir:   Application directory (default: /usr/local/www/dangling-domain-check)
+# dangling_domain_check_node:    Path to node (default: /usr/local/bin/node)
+# dangling_domain_check_log:     Log file (default: /var/log/dangling_domain_check.log)
+# dangling_domain_check_pidfile: PID file (default: /var/run/dangling_domain_check.pid)
 
 . /etc/rc.subr
 

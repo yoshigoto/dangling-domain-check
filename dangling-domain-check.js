@@ -885,6 +885,9 @@ async function probeRegistrableDomain(domain, ctx) {
         else if (result.outcome === 'ANSWER' || result.outcome === 'NODATA' || result.outcome === 'CNAME') dns.status = 'DELEGATED';
         else dns.status = 'LAME';
         if (result.outcome === 'NXDOMAIN') dns.error = 'NXDOMAIN';
+    } else if (result.outcome === 'NXDOMAIN' && result.zone === '.' && result.referrals.length === 0) {
+        // ルートゾーンが NXDOMAIN を返した場合は TLD が存在しないため、このドメイン名は登録できない (入力の誤りなど)。
+        dns.status = 'TLD_NOT_FOUND';
     } else if (result.outcome === 'NXDOMAIN') {
         dns.status = 'NXDOMAIN';
     } else if (result.outcome === 'ANSWER' || result.outcome === 'CNAME') {
@@ -897,6 +900,8 @@ async function probeRegistrableDomain(domain, ctx) {
 
 const rdapResultCache = new Map();
 let rdapBootstrapCache = null;
+// 取得中の bootstrap。同時に届いた検査で IANA への取得が重複しないよう、取得結果を共有する。
+let rdapBootstrapPending = null;
 
 function setRdapCache(domain, value, ttlMs) {
     if (rdapResultCache.size >= RDAP_CACHE_MAX_ENTRIES) {
@@ -959,9 +964,22 @@ async function fetchJsonLimited(url, signal, fetchImpl, { timeoutMs = RDAP_TIMEO
 
 async function getRdapBootstrap(signal, fetchImpl) {
     if (rdapBootstrapCache && rdapBootstrapCache.expiresAt > Date.now()) return rdapBootstrapCache.services;
+    if (signal?.aborted) return null;
+    if (!rdapBootstrapPending) {
+        rdapBootstrapPending = fetchRdapBootstrap(fetchImpl).finally(() => {
+            rdapBootstrapPending = null;
+        });
+    }
+    // 共有する取得は個々の検査の中断では止めず、中断した検査だけ待つのをやめる。
+    const aborted = signal ? new Promise(resolve => signal.addEventListener('abort', () => resolve(null), { once: true })) : null;
+    const services = await (aborted ? Promise.race([rdapBootstrapPending, aborted]) : rdapBootstrapPending);
+    return signal?.aborted ? null : services;
+}
+
+async function fetchRdapBootstrap(fetchImpl) {
     let services = null;
     try {
-        const { httpStatus, json } = await fetchJsonLimited(RDAP_BOOTSTRAP_URL, signal, fetchImpl);
+        const { httpStatus, json } = await fetchJsonLimited(RDAP_BOOTSTRAP_URL, null, fetchImpl);
         if (httpStatus === 200 && Array.isArray(json?.services)) {
             services = new Map();
             for (const [tlds, urls] of json.services) {
@@ -973,7 +991,6 @@ async function getRdapBootstrap(signal, fetchImpl) {
     } catch {
         services = null;
     }
-    if (signal?.aborted) return null;
     rdapBootstrapCache = {
         services,
         expiresAt: Date.now() + (services ? RDAP_BOOTSTRAP_TTL_MS : RDAP_BOOTSTRAP_FAILURE_TTL_MS)
@@ -1136,6 +1153,8 @@ function evaluateDomain(dns, rdap, now = Date.now()) {
         if (rdap.status === 'FOUND') raise('warning', 'NXDOMAIN_BUT_REGISTERED');
         else if (rdap.status === 'NOT_FOUND') raise('danger', 'NOT_REGISTERED');
         else raise('danger', 'NXDOMAIN');
+    } else if (dns.status === 'TLD_NOT_FOUND') {
+        raise('warning', 'TLD_NOT_FOUND');
     } else if (dns.status === 'NOT_DELEGATED') {
         raise('warning', 'NOT_DELEGATED');
     } else if (dns.status === 'LAME') {
@@ -1170,7 +1189,7 @@ function findTakeoverService(hostname) {
 // 参照先のドメイン自体が存在しない場合は、登録単位のドメインの判定で扱うため、ここでは判定しない。
 // 連鎖の途中の名前は別名にすぎないため、内部かどうかは入力したドメインの登録単位と比べる。
 function evaluateCnameReference(reference, registrableDnsStatus, targetRegistrable) {
-    if (reference.targetOutcome !== 'NXDOMAIN' || registrableDnsStatus === 'NXDOMAIN') return {};
+    if (reference.targetOutcome !== 'NXDOMAIN' || registrableDnsStatus === 'NXDOMAIN' || registrableDnsStatus === 'TLD_NOT_FOUND') return {};
     const service = findTakeoverService(reference.value);
     if (service) return { severity: 'danger', reason: 'TAKEOVER_SERVICE', service };
     if (reference.registrableDomain && reference.registrableDomain === targetRegistrable) {
@@ -1318,7 +1337,8 @@ async function checkDomain(target, dependencies = {}) {
 
     const domains = await runWithConcurrency(checkedDomains, PROBE_CONCURRENCY, async domain => {
         const dns = await probeRegistrableDomain(domain, ctx);
-        const rdap = rdapEnabled && !signal?.aborted
+        // 存在しない TLD はレジストリがないため、RDAP には問い合わせない。
+        const rdap = dns.status === 'TLD_NOT_FOUND' ? { status: 'UNSUPPORTED' } : rdapEnabled && !signal?.aborted
             ? await lookup(domain, { signal, fetchImpl: dependencies.fetch })
             : { status: rdapEnabled ? 'ERROR' : 'DISABLED', ...(rdapEnabled ? { detail: 'ABORTED' } : {}) };
         const { severity, reasons } = evaluateDomain(dns, rdap, now);

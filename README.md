@@ -31,7 +31,7 @@ NS・CNAME・MX・SPF・DMARC の各レコードが参照するドメイン名�
 | 判定 | 条件 |
 | --- | --- |
 | 危険 | DNS で NXDOMAIN となり、RDAP でも登録がない、または RDAP で確認できない |
-| 警告 | RDAP では登録があるのに NXDOMAIN (hold など)、委任なし、委任先を確認できない場合、RDAP の状態が redemption period・pending delete・hold、有効期限切れ、有効期限まで 30 日未満 |
+| 警告 | RDAP では登録があるのに NXDOMAIN (hold など)、TLD が存在しない (ルートゾーンが NXDOMAIN を返す。登録はできませんが、タイプミスなどで名前解決できません)、委任なし、委任先を確認できない場合、RDAP の状態が redemption period・pending delete・hold、有効期限切れ、有効期限まで 30 日未満 |
 | 注意 | DNS の問い合わせに失敗して状態を確認できない、DNS では委任があるのに RDAP で登録が見つからない |
 | 正常 | 上記に当てはまらない |
 
@@ -125,7 +125,32 @@ API では `http: true` を指定した場合だけ検査します。HTTP と HT
 http://127.0.0.1:3004/?domain=example.com
 ```
 
-外部に公開する場合は、Node.js をループバックで待ち受けさせ、Nginx などのリバースプロキシで HTTPS を終端してください。FreeBSD 向けの rc.d スクリプトを `FreeBSD/rc.d/dangling_domain_check` に用意しています。
+外部に公開する場合は、Node.js をループバックで待ち受けさせ、Nginx などのリバースプロキシで HTTPS を終端してください。
+
+### FreeBSD (rc.d)
+
+FreeBSD 向けの rc.d スクリプトを `FreeBSD/rc.d/dangling_domain_check` に用意しています。`/usr/local/etc/rc.d/` にコピーし、`/etc/rc.conf` (または `/etc/rc.conf.d/dangling_domain_check`) で有効にします。
+
+```sh
+cp FreeBSD/rc.d/dangling_domain_check /usr/local/etc/rc.d/
+chmod 555 /usr/local/etc/rc.d/dangling_domain_check
+sysrc dangling_domain_check_enable=YES
+```
+
+ポート番号などの環境変数は `dangling_domain_check_env` に空白区切りで指定します。rc.subr が、指定した環境変数を設定してから起動します。
+
+```sh
+sysrc dangling_domain_check_env="HOST=127.0.0.1 PORT=3004 SUBDOMAIN_CHECK_ENABLED=1"
+service dangling_domain_check restart
+```
+
+| rc.conf の変数 | 既定値 | 内容 |
+| --- | --- | --- |
+| `dangling_domain_check_env` | (なし) | 起動時に設定する環境変数 (`PORT`、`HOST`、`RDAP_DISABLED` など) |
+| `dangling_domain_check_chdir` | `/usr/local/www/dangling-domain-check` | アプリケーションのディレクトリ |
+| `dangling_domain_check_node` | `/usr/local/bin/node` | Node.js の実行ファイル |
+| `dangling_domain_check_log` | `/var/log/dangling_domain_check.log` | ログファイル |
+| `dangling_domain_check_pidfile` | `/var/run/dangling_domain_check.pid` | PID ファイル |
 
 `/dangling-domain-check/` のようなサブパスで公開する場合は、ページと API の両方をそのパスの下でプロキシし、バックエンドに転送するときにサブパスを取り除いてください。たとえば、ブラウザーからの API リクエストは `/dangling-domain-check/api/check` となり、バックエンドでは `/api/check` として処理されます。バックエンドの既定ポートは `3004` です。
 

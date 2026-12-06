@@ -557,6 +557,27 @@ test('null MX は参照として扱わず、SPF の include は上限までた�
     assert.equal(result.incomplete, true);
 });
 
+test('存在しない TLD のドメイン名は登録可能とせず、TLD がないと示す', async () => {
+    const { dependencies } = healthyWorld({ wwwTarget: 'cdn.old-host.cmo' });
+    let rdapDomains = [];
+    const result = await checkDomain('example.com', {
+        ...dependencies,
+        lookupRdap: async domain => {
+            rdapDomains.push(domain);
+            return { status: 'UNSUPPORTED' };
+        },
+        now: () => NOW
+    });
+    const typo = byDomain(result)['old-host.cmo'];
+    assert.equal(typo.dns.status, 'TLD_NOT_FOUND');
+    assert.equal(typo.severity, 'warning');
+    assert.deepEqual(typo.reasons, ['TLD_NOT_FOUND']);
+    assert.ok(!rdapDomains.includes('old-host.cmo'));
+    const cname = result.references.find(reference => reference.type === 'CNAME' && reference.value === 'cdn.old-host.cmo');
+    assert.equal(cname.severity, undefined);
+    assert.equal(result.severity, 'warning');
+});
+
 test('RDAP の結果で判定を補う', async () => {
     const { dependencies } = healthyWorld({
         exampleNs: ['ns1.dns-host.net', 'ns1.old-dns.net', 'ns1.held-dns.net']
