@@ -474,6 +474,14 @@ test('ゾーンの確認が中断された場合は、lame とは判定しない
     assert.deepEqual(evaluateZone({ apex: null, childStatus: null }), {});
 });
 
+test('NS の確認が未完了なら、失敗した子ゾーンを lame と判定しない', () => {
+    assert.deepEqual(evaluateZone({
+        apex: 'example.com',
+        childStatus: 'REFUSED',
+        nameserverChecks: [{ side: 'PARENT', nsName: 'ns.example.com', status: 'UNKNOWN', error: 'NAMESERVER_LIMIT' }]
+    }), {});
+});
+
 function multiNsWorld(secondNs) {
     return buildWorld({
         comDelegations: { 'example.com': [{ ns: 'ns.example.com', ip: '198.51.100.10' }, { ns: 'ns2.example.com', ip: '203.0.113.77' }] },
