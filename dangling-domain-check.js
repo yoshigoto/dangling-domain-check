@@ -335,15 +335,18 @@ async function requestHttpStatusWithFallback(hostname, scheme, addresses, signal
     return lastResult || { status: 'ERROR', error: 'CONNECTION_ERROR' };
 }
 
-// fingerprint を指定した場合は、本文を取得して、削除されたリソースを示す応答かどうかを調べる。本文は結果に含めない。
+// fingerprint を指定した場合は、本文の一致を調べる。本文は結果に含めない。
 async function probeHttpHostname(hostname, dependencies, signal, fingerprint = null) {
     const result = await probeHttpHostnameStatus(hostname, dependencies, signal, fingerprint);
     const strip = ({ body, ...status }) => status;
     const output = { name: hostname, http: strip(result.http), https: strip(result.https) };
     if (fingerprint) {
-        const scheme = ['https', 'http'].find(item =>
+        const schemes = ['https', 'http'];
+        const matches = schemes.filter(item =>
             typeof result[item].body === 'string' && fingerprint.bodyPattern.test(result[item].body));
-        output.fingerprint = { service: fingerprint.service, matched: Boolean(scheme), ...(scheme ? { scheme } : {}) };
+        const scheme = matches.find(item => result[item].statusCode >= 400 && result[item].statusCode < 600) || matches[0];
+        const checked = schemes.every(item => result[item].status === 'RESPONSE' && typeof result[item].body === 'string');
+        output.fingerprint = { service: fingerprint.service, matched: scheme ? true : checked ? false : null, ...(scheme ? { scheme } : {}) };
     }
     return output;
 }
@@ -1290,10 +1293,13 @@ async function checkHttpOwners(target, references, dependencies, signal) {
     const results = await runWithConcurrency(selected, HTTP_CHECK_CONCURRENCY, async name => {
         const match = findFingerprintReference(name, references);
         const result = await probe(name, dependencies, signal, match?.fingerprint || null);
-        // 削除されたリソースを示す本文が返った場合は、第三者が同じ名前のリソースを作成できる。
         if (match && result.fingerprint?.matched) {
             const reference = references.find(item => item.type === 'CNAME' && item.owner === name);
-            Object.assign(reference, { severity: 'danger', reason: 'TAKEOVER_FINGERPRINT', service: match.fingerprint.service });
+            const statusCode = result[result.fingerprint.scheme]?.statusCode;
+            const severity = statusCode >= 400 && statusCode < 600 ? 'warning' : 'caution';
+            if (SEVERITY_ORDER.indexOf(severity) > SEVERITY_ORDER.indexOf(reference.severity || 'ok')) {
+                Object.assign(reference, { severity, reason: 'TAKEOVER_FINGERPRINT', service: match.fingerprint.service });
+            }
         }
         return result;
     });
@@ -1448,7 +1454,8 @@ async function checkDomain(target, dependencies = {}) {
             || delegations.some(item => item.nameserverChecks.some(server => server.status === 'UNKNOWN'))
             || subdomains?.skipped > 0 || subdomains?.failed.length > 0
             || subdomains?.ct.status === 'ERROR' || subdomains?.ct.partial === true
-            || httpChecks?.skipped > 0 || httpChecks?.failed.length > 0,
+            || httpChecks?.skipped > 0 || httpChecks?.failed.length > 0
+            || httpChecks?.results.some(result => result.fingerprint?.matched === null) === true,
         queryLimitExceeded: ctx.queryBudget.exhausted === true,
         aborted: signal?.aborted === true,
         checkedAt: new Date(now).toISOString()

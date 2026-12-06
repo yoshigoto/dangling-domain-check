@@ -904,7 +904,7 @@ test('HTTP 検査は許可された入力ドメイン内の CNAME 参照元だ�
     assert.equal(result.incomplete, false);
 });
 
-test('HTTP 検査で、削除されたリソースを示す本文が返った CNAME はテイクオーバー可能として危険とする', async () => {
+test('HTTP 検査でエラー応答の本文が既知の定型句に一致した CNAME は要確認の警告とする', async () => {
     const world = healthyWorld({
         exampleRecords: [
             { type: 'CNAME', name: 'files.example.com', data: 'files.example.com.s3.amazonaws.com' },
@@ -939,11 +939,51 @@ test('HTTP 検査で、削除されたリソースを示す本文が返った CN
     assert.deepEqual(files.fingerprint, { service: 'AWS S3', matched: true, scheme: 'http' });
     assert.equal(files.http.body, undefined);
     const reference = result.references.find(item => item.type === 'CNAME' && item.owner === 'files.example.com');
-    assert.equal(reference.severity, 'danger');
+    assert.equal(reference.severity, 'warning');
     assert.equal(reference.reason, 'TAKEOVER_FINGERPRINT');
     assert.equal(reference.service, 'AWS S3');
-    assert.equal(result.severity, 'danger');
+    assert.equal(result.severity, 'warning');
     assert.equal(result.httpChecks.results.find(item => item.name === 'blog.example.com').fingerprint, undefined);
+});
+
+test('HTTP 200 の本文の定型句一致は不存在と断定せず、より強い DNS 判定を上書きしない', async () => {
+    for (const dangling of [false, true]) {
+        const target = 'files.s3.amazonaws.com';
+        const world = healthyWorld({
+            wwwTarget: target,
+            comDelegations: { 'amazonaws.com': [{ ns: 'ns.amazonaws.com', ip: '203.0.113.70' }] },
+            extraZones: [{
+                name: 'amazonaws.com', ip: '203.0.113.70',
+                records: [
+                    { type: 'NS', name: 'amazonaws.com', data: 'ns.amazonaws.com' },
+                    ...(!dangling ? [{ type: 'A', name: target, data: '192.0.2.10' }] : [])
+                ]
+            }]
+        });
+        const result = await checkDomain('example.com', {
+            ...world.dependencies, httpCheck: true, httpCheckEnabled: true, httpCheckAllowedDomains: ['example.com'],
+            lookupHttpAddresses: async () => [{ address: '8.8.8.8', family: 4 }],
+            requestHttpStatus: async () => ({ status: 'RESPONSE', statusCode: 200, body: 'Documentation: The specified bucket does not exist' }),
+            now: () => NOW
+        });
+        const reference = result.references.find(item => item.owner === 'www.example.com' && item.type === 'CNAME');
+        assert.equal(result.httpChecks.results[0].fingerprint.matched, true);
+        assert.equal(reference.severity, dangling ? 'warning' : 'caution');
+        assert.equal(reference.reason, dangling ? 'DANGLING_CNAME' : 'TAKEOVER_FINGERPRINT');
+        assert.notEqual(result.severity, 'danger');
+    }
+});
+
+test('HTTP の応答があっても本文を取得できなければ検査結果は不完全', async () => {
+    const world = healthyWorld({ wwwTarget: 'files.s3.amazonaws.com' });
+    const result = await checkDomain('example.com', {
+        ...world.dependencies, httpCheck: true, httpCheckEnabled: true, httpCheckAllowedDomains: ['example.com'],
+        lookupHttpAddresses: async () => [{ address: '8.8.8.8', family: 4 }],
+        requestHttpStatus: async () => ({ status: 'RESPONSE', statusCode: 101 }),
+        now: () => NOW
+    });
+    assert.equal(result.httpChecks.results[0].fingerprint.matched, null);
+    assert.equal(result.incomplete, true);
 });
 
 test('HTTP 検査は一度に確認する CNAME 参照元を10件までに制限する', async () => {
