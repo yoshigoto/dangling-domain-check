@@ -166,6 +166,8 @@ curl -s -X POST -H 'Content-Type: application/json' \
   -d '{"domain":"example.com"}' http://127.0.0.1:3004/api/check
 ```
 
+入力には ICANN セクションに基づく登録単位を含む名前を指定してください。`com` や `co.jp` など登録単位を求められない名前は `400 INVALID_DOMAIN` で拒否します。存在しない TLD を含む名前も、登録単位を求められる場合は DNS で確認します。
+
 サブドメインを調べる場合は、`ct` に `true` を、調べる名前を直接指定する場合は、入力したドメイン名の下のホスト名の配列を `subdomains` に指定します (100 件まで)。HTTP/HTTPS の応答状態を確認する場合は `http` に `true` を指定します (サーバー設定と許可リストが必要です)。
 
 ```sh

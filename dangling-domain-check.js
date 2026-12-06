@@ -1356,6 +1356,7 @@ async function enumerateSubdomains(target, zoneStart, ctx, references, dependenc
 }
 
 async function checkDomain(target, dependencies = {}) {
+    if (!getRegistrableDomain(target)) throw new Error('INVALID_DOMAIN');
     const signal = dependencies.signal;
     if (dependencies.httpCheck === true) {
         if (dependencies.httpCheckEnabled !== true) throw new Error('HTTP_CHECK_DISABLED');
@@ -1509,7 +1510,7 @@ function parseRequestedSubdomains(value, domain) {
 
 async function handleCheck(req, res, dependencies) {
     const domain = typeof req.body?.domain === 'string' ? normalizeUserDomain(req.body.domain) : '';
-    if (!domain) return res.status(400).json({ success: false, error: 'INVALID_DOMAIN' });
+    if (!domain || !getRegistrableDomain(domain)) return res.status(400).json({ success: false, error: 'INVALID_DOMAIN' });
     const requestedSubdomains = parseRequestedSubdomains(req.body.subdomains, domain);
     if (!requestedSubdomains || (req.body.ct !== undefined && typeof req.body.ct !== 'boolean')) {
         return res.status(400).json({ success: false, error: 'INVALID_SUBDOMAINS' });

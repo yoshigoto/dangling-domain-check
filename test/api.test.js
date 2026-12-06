@@ -56,6 +56,41 @@ test('不正なドメイン名と不正な JSON は 400 を返す', async () => 
     });
 });
 
+test('登録単位を求められない入力は DNS 問い合わせ前に拒否する', async () => {
+    const world = buildWorld();
+    await withServer(world.dependencies, async base => {
+        for (const domain of ['com', 'https://COM/', 'co.jp', '192.0.2.1']) {
+            const response = await fetch(`${base}/api/check`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ domain })
+            });
+            assert.equal(response.status, 400, domain);
+            assert.deepEqual(await response.json(), { success: false, error: 'INVALID_DOMAIN' });
+        }
+        assert.deepEqual(world.queries, []);
+        const response = await fetch(`${base}/api/check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ domain: 'foo.co.jp' })
+        });
+        assert.equal(response.status, 200);
+        const result = await response.json();
+        assert.equal(result.targetRegistrable, 'foo.co.jp');
+        assert.ok(result.domains.some(domain => domain.domain === 'foo.co.jp'));
+
+        const unknownTld = await fetch(`${base}/api/check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ domain: 'example.cmo' })
+        });
+        assert.equal(unknownTld.status, 200);
+        const unknownResult = await unknownTld.json();
+        assert.equal(unknownResult.domains.find(domain => domain.domain === 'example.cmo').dns.status, 'TLD_NOT_FOUND');
+        assert.equal(unknownResult.severity, 'warning');
+    });
+});
+
 test('subdomains と ct は入力したドメイン名の下の名前と真偽値だけを受け付ける', async () => {
     await withServer(dependencies, async base => {
         const post = body => fetch(`${base}/api/check`, {

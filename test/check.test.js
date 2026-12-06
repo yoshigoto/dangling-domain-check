@@ -55,6 +55,14 @@ test('getRegistrableDomain は ICANN セクションの登録単位を返す', (
     assert.equal(getRegistrableDomain('com'), null);
 });
 
+test('登録単位を求められない対象は直接検査できない', async () => {
+    const world = buildWorld();
+    for (const target of ['com', 'co.jp', '192.0.2.1']) {
+        await assert.rejects(checkDomain(target, world.dependencies), { message: 'INVALID_DOMAIN' });
+    }
+    assert.deepEqual(world.queries, []);
+});
+
 test('参照先がすべて正常なら ok を返し、NS と CNAME の参照を集める', async () => {
     const { dependencies } = healthyWorld();
     const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
