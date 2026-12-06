@@ -1197,7 +1197,7 @@ function evaluateDomain(dns, rdap, now = Date.now()) {
     if (dns.status === 'NXDOMAIN') {
         if (rdap.status === 'FOUND') raise('warning', 'NXDOMAIN_BUT_REGISTERED');
         else if (rdap.status === 'NOT_FOUND') raise('danger', 'NOT_REGISTERED');
-        else raise('danger', 'NXDOMAIN');
+        else raise('warning', 'NXDOMAIN');
     } else if (dns.status === 'TLD_NOT_FOUND') {
         raise('warning', 'TLD_NOT_FOUND');
     } else if (dns.status === 'NOT_DELEGATED') {
@@ -1388,11 +1388,16 @@ async function checkDomain(target, dependencies = {}) {
             ? await lookup(domain, { signal, fetchImpl: dependencies.fetch })
             : { status: rdapEnabled ? 'ERROR' : 'DISABLED', ...(rdapEnabled ? { detail: 'ABORTED' } : {}) };
         const { severity, reasons } = evaluateDomain(dns, rdap, now);
+        const registrationStatus = dns.status === 'TLD_NOT_FOUND' ? 'NOT_APPLICABLE'
+            : rdap.status === 'FOUND' ? 'REGISTERED'
+            : rdap.status === 'NOT_FOUND' ? 'NOT_REGISTERED'
+            : 'UNKNOWN';
         return {
             domain,
             isTarget: domain === targetRegistrable,
             referenceTypes: [...new Set(references.filter(reference => reference.registrableDomain === domain).map(reference => reference.type))],
             severity,
+            registrationStatus,
             reasons,
             dns,
             rdap
@@ -1428,7 +1433,9 @@ async function checkDomain(target, dependencies = {}) {
         httpChecks,
         severity: overall,
         rdapEnabled,
+        registrationIncomplete: skippedDomains.length > 0 || domains.some(domain => domain.registrationStatus === 'UNKNOWN'),
         incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0
+            || domains.some(domain => domain.rdap.status === 'ERROR')
             || mail.failed.length > 0 || mail.spfLookupLimitReached || cnameChecks.failed.length > 0
             || skippedDelegations > 0 || zone.skippedNameservers > 0 || delegations.some(item => item.skippedNameservers > 0)
             || zone.nameserverChecks.some(server => server.status === 'UNKNOWN')

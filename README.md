@@ -24,18 +24,22 @@ NS・CNAME・MX・SPF・DMARC の各レコードが参照するドメイン名�
 登録単位のドメイン名ごとに、次の 2 つを確認します。
 
 - **DNS**: OS のリゾルバーを使わず、[dns-self-resolver](https://github.com/yoshigoto/dns-self-resolver) を使ってルートゾーンから委任をたどります。DNS の応答から、委任あり・存在しない (NXDOMAIN)・委任なし・委任先を確認できない場合を区別します。委任先を確認できない場合には、lame delegation のほか、一時的な通信障害なども含まれます。
-- **RDAP**: [IANA の RDAP bootstrap](https://data.iana.org/rdap/dns.json) に登録されているレジストリでは、登録状態と有効期限を確認します。RDAP を提供していない TLD (.jp など) は DNS の結果だけで判定します。
+- **RDAP**: [IANA の RDAP bootstrap](https://data.iana.org/rdap/dns.json) に登録されているレジストリでは、登録状態と有効期限を確認します。RDAP 未対応・無効・取得失敗の場合は登録状態を「不明」とし、DNS から登録の有無や第三者による登録可否を推定しません。
 
 ## 判定
 
 | 判定 | 条件 |
 | --- | --- |
-| 危険 | DNS で NXDOMAIN となり、RDAP でも登録がない、または RDAP で確認できない |
-| 警告 | RDAP では登録があるのに NXDOMAIN (hold など)、TLD が存在しない (ルートゾーンが NXDOMAIN を返す。登録はできませんが、タイプミスなどで名前解決できません)、委任なし、委任先を確認できない場合、RDAP の状態が redemption period・pending delete・hold、有効期限切れ、有効期限まで 30 日未満 |
+| 危険 | DNS で NXDOMAIN となり、RDAP でも登録がない |
+| 警告 | NXDOMAIN だが登録状態が不明、RDAP では登録があるのに NXDOMAIN (hold など)、TLD が存在しない (ルートゾーンが NXDOMAIN を返す。登録はできませんが、タイプミスなどで名前解決できません)、委任なし、委任先を確認できない場合、RDAP の状態が redemption period・pending delete・hold、有効期限切れ、有効期限まで 30 日未満 |
 | 注意 | DNS の問い合わせに失敗して状態を確認できない、DNS では委任があるのに RDAP で登録が見つからない |
 | 正常 | 上記に当てはまらない |
 
 NXDOMAIN は、登録されていても停止 (hold) などで DNS から除かれている場合にも返ります。判定は「登録できる可能性」を示すもので、実際に登録できるかどうかはレジストラで確認してください。
+
+参照の危険度 (`severity`) と登録状態 (`domains[].registrationStatus`) は別項目です。登録状態は `REGISTERED` (RDAP で登録あり)、`NOT_REGISTERED` (RDAP で登録なし)、`UNKNOWN` (未対応・無効・取得失敗)、`NOT_APPLICABLE` (TLD が存在せず登録対象外) です。取得失敗の理由は `domains[].rdap.detail` に含まれます。
+
+登録状態が不明なドメイン名や、上限により未検査のドメイン名がある場合は `registrationIncomplete: true` になります。RDAP の取得失敗は、検査全体の `incomplete` も `true` にします。RDAP 未対応・無効だけでは `incomplete` は変更せず、登録確認の未完了を `registrationIncomplete` で示します。DNS の委任が有効でも登録状態は不明のままで、「正常」は確認できた範囲で問題が見つからなかったことを意味し、安全性を保証しません。
 
 ### ゾーンの委任先
 

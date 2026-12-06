@@ -96,7 +96,7 @@ test('入力名と www の CNAME 連鎖で失敗した名前と理由を返し�
     }
 });
 
-test('NS のドメインがレジストリに存在しない場合は danger とする', async () => {
+test('NS のドメインが DNS に存在せず登録状態が不明の場合は warning とする', async () => {
     // old-dns.net は net ゾーンに委任がなく NXDOMAIN になる。NS 名も解決できない。
     const { dependencies } = buildWorld({
         comDelegations: { 'example.com': [{ ns: 'ns1.old-dns.net' }] },
@@ -105,9 +105,9 @@ test('NS のドメインがレジストリに存在しない場合は danger と
     const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
     const domains = byDomain(result);
 
-    assert.equal(result.severity, 'danger');
+    assert.equal(result.severity, 'warning');
     assert.equal(domains['old-dns.net'].dns.status, 'NXDOMAIN');
-    assert.equal(domains['old-dns.net'].severity, 'danger');
+    assert.equal(domains['old-dns.net'].severity, 'warning');
     assert.deepEqual(domains['old-dns.net'].reasons, ['NXDOMAIN']);
     assert.deepEqual(domains['old-dns.net'].rdap, { status: 'DISABLED' });
     // 委任先が応答しないため、入力したドメイン自体は lame になる。
@@ -116,13 +116,13 @@ test('NS のドメインがレジストリに存在しない場合は danger と
     assert.deepEqual(result.zone.parentNs, ['ns1.old-dns.net']);
 });
 
-test('CNAME の参照先ドメインが存在しない場合は danger とし、参照先の状態を示す', async () => {
+test('CNAME の参照先ドメインが DNS に存在せず登録状態が不明の場合は warning とする', async () => {
     const { dependencies } = healthyWorld({ wwwTarget: 'shop.gone-saas.com' });
     const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
     const domains = byDomain(result);
 
-    assert.equal(result.severity, 'danger');
-    assert.equal(domains['gone-saas.com'].severity, 'danger');
+    assert.equal(result.severity, 'warning');
+    assert.equal(domains['gone-saas.com'].severity, 'warning');
     assert.deepEqual(domains['gone-saas.com'].referenceTypes, ['CNAME']);
     const cname = result.references.find(reference => reference.type === 'CNAME');
     assert.equal(cname.value, 'shop.gone-saas.com');
@@ -633,9 +633,9 @@ test('サブゾーンの委任先のネームサーバーを 1 台ずつ確認�
         { nsName: 'ns1.gone-dns.com', status: 'NO_ADDRESS' }
     ]);
     const domains = byDomain(result);
-    assert.equal(domains['gone-dns.com'].severity, 'danger');
+    assert.equal(domains['gone-dns.com'].severity, 'warning');
     assert.deepEqual(domains['gone-dns.com'].referenceTypes, ['NS_SUBZONE']);
-    assert.equal(result.severity, 'danger');
+    assert.equal(result.severity, 'warning');
 });
 
 test('MX・SPF・DMARC が参照するドメイン名を集め、失効を調べる', async () => {
@@ -662,10 +662,10 @@ test('MX・SPF・DMARC が参照するドメイン名を集め、失効を調べ
     assert.deepEqual(pick('DMARC'), ['_dmarc.example.com>reports.gone-report.com', '_dmarc.example.com>example.com']);
     const domains = byDomain(result);
     for (const [domain, type] of [['gone-mail.com', 'MX'], ['gone-a.com', 'SPF'], ['gone-spf.com', 'SPF'], ['gone-report.com', 'DMARC']]) {
-        assert.equal(domains[domain].severity, 'danger', domain);
+        assert.equal(domains[domain].severity, 'warning', domain);
         assert.deepEqual(domains[domain].referenceTypes, [type], domain);
     }
-    assert.equal(result.severity, 'danger');
+    assert.equal(result.severity, 'warning');
     assert.deepEqual(result.mail, { failed: [], spfLookupLimitReached: false });
     assert.equal(result.incomplete, false);
 });
@@ -702,6 +702,7 @@ test('存在しない TLD のドメイン名は登録可能とせず、TLD が�
     const typo = byDomain(result)['old-host.cmo'];
     assert.equal(typo.dns.status, 'TLD_NOT_FOUND');
     assert.equal(typo.severity, 'warning');
+    assert.equal(typo.registrationStatus, 'NOT_APPLICABLE');
     assert.deepEqual(typo.reasons, ['TLD_NOT_FOUND']);
     assert.ok(!rdapDomains.includes('old-host.cmo'));
     const cname = result.references.find(reference => reference.type === 'CNAME' && reference.value === 'cdn.old-host.cmo');
@@ -735,6 +736,40 @@ test('RDAP の結果で判定を補う', async () => {
     assert.equal(domains['held-dns.net'].severity, 'warning');
     assert.deepEqual(domains['held-dns.net'].reasons, ['NXDOMAIN_BUT_REGISTERED', 'RDAP_REDEMPTION_PERIOD', 'RDAP_HOLD', 'EXPIRED']);
     assert.deepEqual(result.domains.map(domain => domain.severity), ['danger', 'warning', 'warning', 'ok']);
+    assert.equal(domains['old-dns.net'].registrationStatus, 'NOT_REGISTERED');
+    assert.equal(domains['held-dns.net'].registrationStatus, 'REGISTERED');
+    assert.equal(result.registrationIncomplete, false);
+});
+
+test('登録状態と確認の未完了は DNS の危険度から独立して返す', async () => {
+    const cases = [
+        { rdap: { status: 'FOUND', statuses: ['active'] }, registration: 'REGISTERED', delegated: 'ok', missing: 'warning', reason: 'NXDOMAIN_BUT_REGISTERED' },
+        { rdap: { status: 'NOT_FOUND' }, registration: 'NOT_REGISTERED', delegated: 'caution', missing: 'danger', reason: 'NOT_REGISTERED' },
+        { rdap: { status: 'UNSUPPORTED' }, registration: 'UNKNOWN', delegated: 'ok', missing: 'warning', reason: 'NXDOMAIN' },
+        { rdap: { status: 'DISABLED' }, registration: 'UNKNOWN', delegated: 'ok', missing: 'warning', reason: 'NXDOMAIN' },
+        { rdap: { status: 'ERROR', detail: 'FETCH_FAILED' }, registration: 'UNKNOWN', delegated: 'ok', missing: 'warning', reason: 'NXDOMAIN' }
+    ];
+    for (const entry of cases) {
+        for (const missing of [false, true]) {
+            const domain = missing ? 'gone-saas.com' : 'dns-host.net';
+            const { dependencies } = healthyWorld({ wwwTarget: missing ? `shop.${domain}` : `cdn.${domain}` });
+            const result = await checkDomain('example.com', {
+                ...dependencies,
+                rdapEnabled: entry.rdap.status !== 'DISABLED',
+                lookupRdap: async name => name === domain ? entry.rdap : { status: 'FOUND', statuses: ['active'] },
+                now: () => NOW
+            });
+            const checked = byDomain(result)[domain];
+            assert.equal(checked.dns.status, missing ? 'NXDOMAIN' : 'DELEGATED');
+            assert.equal(checked.registrationStatus, entry.registration);
+            assert.equal(checked.severity, missing ? entry.missing : entry.delegated);
+            assert.equal(result.severity, checked.severity);
+            assert.deepEqual(checked.rdap, entry.rdap);
+            if (missing) assert.deepEqual(checked.reasons, [entry.reason]);
+            assert.equal(result.registrationIncomplete, entry.registration === 'UNKNOWN');
+            assert.equal(result.incomplete, entry.rdap.status === 'ERROR');
+        }
+    }
 });
 
 test('中断された場合は確認できなかったものとして扱い、不完全と示す', async () => {

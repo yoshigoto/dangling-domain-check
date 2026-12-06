@@ -34,7 +34,9 @@ test('POST /api/check は検査結果を返す', async () => {
         const result = await response.json();
         assert.equal(result.success, true);
         assert.equal(result.target, 'example.com');
-        assert.equal(result.severity, 'danger');
+        assert.equal(result.severity, 'warning');
+        assert.equal(result.registrationIncomplete, true);
+        assert.equal(result.domains.find(domain => domain.domain === 'old-dns.net').registrationStatus, 'UNKNOWN');
     });
 });
 

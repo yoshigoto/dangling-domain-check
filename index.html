@@ -214,7 +214,7 @@ const MESSAGES = {
         domainsTitle: '参照先のドメイン名',
         referencesTitle: '参照の一覧',
         col: {
-            severity: '判定', domain: '登録単位のドメイン名', referencedBy: '参照の種類', dns: 'DNS', rdap: 'RDAP',
+            severity: '判定', domain: '登録単位のドメイン名', referencedBy: '参照の種類', dns: 'DNS', rdap: '登録状態 / RDAP',
             detail: '説明', type: '種類', owner: '参照元の名前', value: '参照先', registrable: '登録単位', targetState: '参照先の状態',
             zone: 'ゾーン', nameservers: 'ネームサーバー'
         },
@@ -224,12 +224,13 @@ const MESSAGES = {
             LAME: '委任先を確認できず', UNKNOWN: '確認できず', TLD_NOT_FOUND: 'TLD が存在しない'
         },
         rdapStatus: { FOUND: '登録あり', NOT_FOUND: '登録なし', UNSUPPORTED: 'RDAP 未対応', ERROR: '取得失敗', DISABLED: '無効' },
+        registrationStatus: { REGISTERED: '登録あり', NOT_REGISTERED: '登録なし', UNKNOWN: '登録状態不明', NOT_APPLICABLE: '登録対象外 (TLD なし)' },
         expiration: '有効期限',
         selfDomain: '入力したドメイン名',
         nameservers: 'ネームサーバー',
         reasons: {
             NOT_REGISTERED: 'DNS では存在せず (NXDOMAIN)、RDAP でも登録が見つかりません。第三者が登録できる可能性が高い状態です。',
-            NXDOMAIN: 'レジストリの権威サーバーが NXDOMAIN を返しました。RDAP で確認できないため断定はできませんが、第三者が登録できる可能性があります。',
+            NXDOMAIN: 'レジストリの権威サーバーが NXDOMAIN を返しました。登録状態は不明です。DNS に存在しないことだけでは、第三者が登録できるとは判断できません。',
             NXDOMAIN_BUT_REGISTERED: 'RDAP では登録されていますが、DNS には存在しません (NXDOMAIN)。登録の停止 (hold) や失効手続き中の可能性があります。',
             TLD_NOT_FOUND: 'ルートゾーンに TLD が存在しないため、このドメイン名は登録できず、名前解決もできません。ドメイン名の誤り (タイプミスなど) の可能性があります。',
             NOT_DELEGATED: 'ドメイン名は存在しますが、NS レコードによる委任がありません。',
@@ -261,6 +262,7 @@ const MESSAGES = {
         targetOutcomeUnknown: '確認できず',
         notes: {
             incomplete: '未確認の項目があるため、結果は不完全です。',
+            registrationIncomplete: '登録状態を確認できていないドメイン名があります。「正常」は確認できた範囲で問題が見つからなかったことを示し、登録状態や安全性を保証しません。',
             queryLimit: 'DNS メッセージ送信数の上限に達しました。',
             aborted: '制限時間内に完了しませんでした。',
             skipped: '調べるドメイン名の数の上限を超えたため、次のドメイン名は調べていません: ',
@@ -350,7 +352,7 @@ const MESSAGES = {
         domainsTitle: 'Referenced domains',
         referencesTitle: 'References',
         col: {
-            severity: 'Result', domain: 'Registrable domain', referencedBy: 'Referenced by', dns: 'DNS', rdap: 'RDAP',
+            severity: 'Result', domain: 'Registrable domain', referencedBy: 'Referenced by', dns: 'DNS', rdap: 'Registration / RDAP',
             detail: 'Details', type: 'Type', owner: 'Owner name', value: 'Target', registrable: 'Registrable domain', targetState: 'Target status',
             zone: 'Zone', nameservers: 'Name servers'
         },
@@ -360,12 +362,13 @@ const MESSAGES = {
             LAME: 'Delegated servers could not be checked', UNKNOWN: 'Unknown', TLD_NOT_FOUND: 'TLD does not exist'
         },
         rdapStatus: { FOUND: 'Registered', NOT_FOUND: 'Not found', UNSUPPORTED: 'No RDAP service', ERROR: 'Lookup failed', DISABLED: 'Disabled' },
+        registrationStatus: { REGISTERED: 'Registered', NOT_REGISTERED: 'Not registered', UNKNOWN: 'Registration unknown', NOT_APPLICABLE: 'Not applicable (no TLD)' },
         expiration: 'Expires',
         selfDomain: 'Input domain',
         nameservers: 'Name servers',
         reasons: {
             NOT_REGISTERED: 'The domain does not exist in DNS (NXDOMAIN) and RDAP has no registration. It is likely available for anyone to register.',
-            NXDOMAIN: 'The registry name servers returned NXDOMAIN. RDAP could not confirm it, but the domain may be available for anyone to register.',
+            NXDOMAIN: 'The registry name servers returned NXDOMAIN. Registration status is unknown. Absence from DNS alone does not establish that a third party can register the domain.',
             NXDOMAIN_BUT_REGISTERED: 'RDAP shows a registration, but the domain does not exist in DNS (NXDOMAIN). It may be on hold or in the deletion process.',
             TLD_NOT_FOUND: 'The TLD does not exist in the root zone, so this domain cannot be registered or resolved. The name may contain a typo.',
             NOT_DELEGATED: 'The name exists but is not delegated with NS records.',
@@ -397,6 +400,7 @@ const MESSAGES = {
         targetOutcomeUnknown: 'Unknown',
         notes: {
             incomplete: 'Some items were not checked. The results are incomplete.',
+            registrationIncomplete: 'Registration status could not be confirmed for some domains. OK means no problems were found in the completed checks; it does not guarantee registration status or safety.',
             queryLimit: 'The DNS message limit was reached.',
             aborted: 'The check did not finish within the time limit.',
             skipped: 'The domain limit was exceeded, so these domains were not checked: ',
@@ -537,6 +541,7 @@ function renderSummary(result) {
     if (result.mail?.failed?.length) notes.push(t.notes.mailFailed(result.mail.failed.map(item => `${item.name} (${item.type})`)));
     if (result.mail?.spfLookupLimitReached) notes.push(t.notes.spfLookupLimit);
     if (result.incomplete) notes.push(t.notes.incomplete);
+    if (result.registrationIncomplete) notes.push(t.notes.registrationIncomplete);
     if (result.queryLimitExceeded) notes.push(t.notes.queryLimit);
     if (result.aborted) notes.push(t.notes.aborted);
     if (result.skippedDomains?.length) notes.push(t.notes.skipped + result.skippedDomains.join(', '));
@@ -617,7 +622,8 @@ function renderDomains(result) {
                 el('ul', { className: 'compact' }, domain.dns.nameservers.map(nameserver =>
                     el('li', {}, el('span', { className: 'mono' }, nameserver))))));
         }
-        const rdapCell = el('td', { className: 'rdap-column' }, t.rdapStatus[domain.rdap.status] || domain.rdap.status);
+        const rdapCell = el('td', { className: 'rdap-column' }, t.registrationStatus[domain.registrationStatus] || domain.registrationStatus);
+        rdapCell.append(el('div', { className: 'muted' }, `RDAP: ${t.rdapStatus[domain.rdap.status] || domain.rdap.status}${domain.rdap.detail ? ` (${domain.rdap.detail})` : ''}`));
         if (domain.rdap.expiration) rdapCell.append(el('div', { className: 'muted' }, `${t.expiration}: ${formatDate(domain.rdap.expiration)}`));
         if (domain.rdap.statuses?.length) {
             rdapCell.append(el('ul', { className: 'compact muted' }, domain.rdap.statuses.map(status =>

@@ -184,10 +184,45 @@ test('既定の CNAME 確認失敗は両言語の概要に名前と理由を表�
             severity: 'ok',
             target: 'example.com',
             incomplete: true,
+            registrationIncomplete: true,
             cnameChecks: { failed: [{ name: 'www.example.com', error: 'TIMEOUT' }] }
         }, t, element, severity => severity));
         assert.ok(text.includes(t.notes.incomplete));
+        assert.ok(text.includes(t.notes.registrationIncomplete));
         assert.ok(text.includes('www.example.com'));
         assert.ok(text.includes('TIMEOUT'));
+    }
+});
+
+test('登録状態不明と RDAP の未確認理由を両言語のドメイン表に表示する', () => {
+    const messagesSource = html.match(/const MESSAGES = ([\s\S]*?);\nconst t =/)?.[1];
+    const domainsSource = html.match(/^function renderDomains\(result\) \{[\s\S]*?^\}/m)?.[0];
+    assert.ok(messagesSource && domainsSource);
+    const messages = new Function(`return (${messagesSource});`)();
+    const element = (tag, attributes, ...children) => {
+        const node = el(tag, attributes, ...children);
+        node.append = child => node.children.push(child);
+        return node;
+    };
+    for (const language of ['ja', 'en']) {
+        const t = messages[language];
+        const renderDomains = new Function('result', 't', 'el', 'badge', 'renderDetails', 'getAdvice', `
+            ${domainsSource}
+            return renderDomains(result);
+        `);
+        const domains = ['UNSUPPORTED', 'DISABLED', 'ERROR'].map(status => ({
+            domain: `${status.toLowerCase()}.com`,
+            registrationStatus: 'UNKNOWN',
+            severity: 'ok',
+            referenceTypes: ['CNAME'],
+            reasons: [],
+            dns: { status: 'DELEGATED' },
+            rdap: { status, ...(status === 'ERROR' ? { detail: 'FETCH_FAILED' } : {}) }
+        }));
+        const text = textContent(renderDomains({ domains }, t, element, severity => severity, () => null, () => []));
+        assert.ok(text.includes(t.col.rdap));
+        assert.equal(text.split(t.registrationStatus.UNKNOWN).length - 1, 3);
+        for (const domain of domains) assert.ok(text.includes(`RDAP: ${t.rdapStatus[domain.rdap.status]}`));
+        assert.ok(text.includes('FETCH_FAILED'));
     }
 });
