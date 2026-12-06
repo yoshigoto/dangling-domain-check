@@ -108,6 +108,7 @@
         .notes { color: #555; font-size: 13px; line-height: 1.7; }
         .note-target { margin-left: 1.5em; }
         .note-related { margin-left: 1.5em; }
+        .note-advice { margin-left: 1.5em; }
         .site-footer { text-align: center; color: #888; font-size: 13px; margin-top: 24px; line-height: 1.7; }
         .site-footer a { color: #888; }
     </style>
@@ -278,6 +279,7 @@ const MESSAGES = {
                 target: servers ? `子ゾーン側の問題のあるネームサーバー: ${servers}` : null
             }),
             nameserverChecks: servers => ({ description: '親ゾーンの委任先:', target: servers }),
+            nameserversSkipped: names => ({ description: '上限に達したため、次のネームサーバーは確認していません:', target: names.join(', ') }),
             delegationsSkipped: count => `調べるサブゾーンの数の上限を超えたため、${count} 件の委任は調べていません。`,
             mailFailed: names => ({ description: '次のレコードを取得できませんでした。', target: names.join(', ') }),
             spfLookupLimit: 'SPF の include / redirect が 10 回を超えたため、それ以降はたどっていません。',
@@ -290,7 +292,7 @@ const MESSAGES = {
             ctPartial: 'CT ログの一部しか取得できなかったため、見つからないサブドメインがあります。',
             ctError: detail => `CT ログを取得できなかったため、サブドメインを調べられませんでした (${detail || '-'})。`,
             ctDisabled: 'このサーバーでは CT ログの利用を無効にしています。',
-            httpChecksDescription: '応答コードと既知の定型句への本文の一致を確認します。一致はリソースの不存在や取得可否を証明しません (本文は表示しません)。',
+            httpChecksDescription: '応答コードと既知の定型句への本文の一致を確認します。一致しても、リソースが存在しないことや参照先の名前を第三者が取得できることは証明できません (本文は表示しません)。',
             fingerprintMatched: '本文の定型句が一致 (要確認)',
             fingerprintNotMatched: '該当なし',
             fingerprintUnknown: '本文を確認できず',
@@ -424,6 +426,7 @@ const MESSAGES = {
                 target: servers ? `Problematic child-side name servers: ${servers}` : null
             }),
             nameserverChecks: servers => ({ description: 'Parent-side name servers:', target: servers }),
+            nameserversSkipped: names => ({ description: 'The name server limit was reached, so these name servers were not checked:', target: names.join(', ') }),
             delegationsSkipped: count => `${count} subzone delegation(s) were not checked because the limit was exceeded.`,
             mailFailed: names => ({ description: 'Could not retrieve these records:', target: names.join(', ') }),
             spfLookupLimit: 'SPF include / redirect references were followed up to 10 lookups; the rest were not checked.',
@@ -436,7 +439,7 @@ const MESSAGES = {
             ctPartial: 'Only part of the CT log could be retrieved, so some subdomains may not be found.',
             ctError: detail => `Could not retrieve the CT log, so subdomains were not checked (${detail || '-'}).`,
             ctDisabled: 'CT log lookups are disabled on this server.',
-            httpChecksDescription: 'Status codes and known response-body phrases are checked. A match does not establish resource absence or whether a name can be claimed (the body is not shown).',
+            httpChecksDescription: 'Status codes and known response-body phrases are checked. A match does not establish that a resource is absent or that a third party can claim the referenced name (the body is not shown).',
             fingerprintMatched: 'body phrase matched (review)',
             fingerprintNotMatched: 'no match',
             fingerprintUnknown: 'body could not be checked',
@@ -547,15 +550,19 @@ function renderSummary(result) {
     const notes = [];
     const zoneReason = result.zone?.reason;
     const parentServers = (result.zone?.nameserverChecks || []).filter(server => server.side === 'PARENT');
-    const parentServersNote = parentServers.length
-        ? t.notes.nameserverChecks(parentServers.map(nameserverStatusText).join(', '))
+    const parentServersToDisplay = parentServers.filter(server => server.error !== 'NAMESERVER_LIMIT');
+    const parentServersNote = parentServersToDisplay.length
+        ? t.notes.nameserverChecks(parentServersToDisplay.map(nameserverStatusText).join(', '))
         : null;
     if (result.zone?.apex && (zoneReason === 'ZONE_PARTIALLY_LAME' || zoneReason === 'ZONE_NS_UNREACHABLE')) {
         const parentServerNames = new Set(parentServers.map(server => server.nsName));
         const failed = (result.zone.nameserverChecks || []).filter(server =>
             server.status !== 'OK' && server.status !== 'UNKNOWN' && !parentServerNames.has(server.nsName)
         );
-        const zoneNote = t.notes.zoneNameservers(t.zoneReasons[zoneReason], failed.map(nameserverStatusText).join(', '));
+        const zoneNote = {
+            ...t.notes.zoneNameservers(t.zoneReasons[zoneReason], failed.map(nameserverStatusText).join(', ')),
+            advice: t.zoneAdvice[zoneReason]
+        };
         if (parentServersNote) notes.push({ ...parentServersNote, related: zoneNote });
         else notes.push(zoneNote);
     } else {
@@ -565,6 +572,17 @@ function renderSummary(result) {
         }
         if (parentServersNote) notes.push(parentServersNote);
     }
+    const skippedNameservers = [
+        ...(result.zone?.nameserverChecks || [])
+            .filter(server => server.error === 'NAMESERVER_LIMIT')
+            .map(server => `${result.zone.apex}: ${server.nsName}`),
+        ...(result.delegations || []).flatMap(delegation =>
+            (delegation.nameserverChecks || [])
+                .filter(server => server.error === 'NAMESERVER_LIMIT')
+                .map(server => `${delegation.zone}: ${server.nsName}`)
+        )
+    ];
+    if (skippedNameservers.length) notes.push(t.notes.nameserversSkipped([...new Set(skippedNameservers)]));
     if (result.skippedDelegations > 0) notes.push(t.notes.delegationsSkipped(result.skippedDelegations));
     if (result.mail?.failed?.length) notes.push(t.notes.mailFailed(result.mail.failed.map(item => `${item.name} (${item.type})`)));
     if (result.mail?.spfLookupLimitReached) notes.push(t.notes.spfLookupLimit);
@@ -586,16 +604,15 @@ function renderSummary(result) {
         if (info.ct.partial) notes.push(t.notes.ctPartial);
         if (info.skipped > 0) notes.push(t.notes.subdomainsSkipped(info.skipped));
     }
-    if (notes.length) summary.append(el('ul', { className: 'compact notes' }, notes.map(note => el('li', {},
-        typeof note === 'string' ? note : [
-            note.description,
-            note.target ? el('div', { className: 'note-target' }, note.target) : null,
-            note.related ? el('div', { className: 'note-related' },
-                note.related.description,
-                note.related.target ? el('div', { className: 'note-target' }, note.related.target) : null
-            ) : null
-        ]
-    ))));
+    const renderNote = (note, className = '') => el(className ? 'div' : 'li', className ? { className } : {},
+        note.description,
+        note.target ? el('div', { className: 'note-target' }, note.target) : null,
+        note.advice ? el('div', { className: 'note-advice' }, el('strong', {}, t.adviceLabel), ' ', note.advice) : null,
+        note.related ? renderNote(note.related, 'note-related') : null
+    );
+    if (notes.length) summary.append(el('ul', { className: 'compact notes' }, notes.map(note =>
+        typeof note === 'string' ? el('li', {}, note) : renderNote(note)
+    )));
     return summary;
 }
 

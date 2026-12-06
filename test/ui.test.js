@@ -218,7 +218,8 @@ test('親の NS ごとの状態と未確認を両言語の概要に表示する'
                     { side: 'PARENT', nsName: 'ns1.example.com', status: 'OK' },
                     { side: 'PARENT', nsName: 'ns2.example.com', status: 'UNREACHABLE', error: 'TIMEOUT' },
                     { side: 'PARENT', nsName: 'ns3.example.com', status: 'UNKNOWN', error: 'NAMESERVER_LIMIT' },
-                    { side: 'CHILD', nsName: 'ns-child.example.com', status: 'UNREACHABLE', error: 'TIMEOUT' }
+                    { side: 'CHILD', nsName: 'ns-child.example.com', status: 'UNREACHABLE', error: 'TIMEOUT' },
+                    { side: 'CHILD', nsName: 'ns-child-limit.example.com', status: 'UNKNOWN', error: 'NAMESERVER_LIMIT' }
                 ]
             }
         };
@@ -238,13 +239,20 @@ test('親の NS ごとの状態と未確認を両言語の概要に表示する'
         assert.equal(relatedNote.children[0], t.notes.zoneNameservers(t.zoneReasons.ZONE_NS_UNREACHABLE, '').description);
         assert.ok(affectedNameservers.children[0].includes('ns-child.example.com'));
         assert.ok(!affectedNameservers.children[0].includes('ns2.example.com'));
+        assert.ok(text.includes(t.zoneAdvice.ZONE_NS_UNREACHABLE));
+        const skippedNameservers = t.notes.nameserversSkipped([
+            'example.com: ns3.example.com',
+            'example.com: ns-child-limit.example.com'
+        ]);
+        assert.ok(text.includes(skippedNameservers.description));
+        assert.ok(text.includes(skippedNameservers.target));
         assert.ok(text.includes(t.notes.incomplete));
         assert.ok(text.includes('ns1.example.com'));
         assert.ok(text.includes('ns2.example.com'));
         assert.ok(text.includes('ns-child.example.com'));
         assert.ok(text.includes('TIMEOUT'));
         assert.ok(text.includes('ns3.example.com'));
-        assert.ok(text.includes(t.nsCheckStatus.UNKNOWN));
+        assert.ok(text.includes('ns-child-limit.example.com'));
     }
 });
 
