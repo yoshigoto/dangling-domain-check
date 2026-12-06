@@ -106,8 +106,6 @@
         .advice { margin-top: 6px; color: #7b241c; }
         .muted { color: #777; font-size: 13px; }
         .notes { color: #555; font-size: 13px; line-height: 1.7; }
-        .note-target { margin-left: 1.5em; }
-        .note-related { margin-left: 1.5em; }
         .note-advice { margin-left: 1.5em; }
         .site-footer { text-align: center; color: #888; font-size: 13px; margin-top: 24px; line-height: 1.7; }
         .site-footer a { color: #888; }
@@ -652,11 +650,11 @@ function renderSummary(result) {
         if (info.ct.partial) notes.push(t.notes.ctPartial);
         if (info.skipped > 0) notes.push(t.notes.subdomainsSkipped(info.skipped));
     }
-    const renderNote = (note, className = '') => el(className ? 'div' : 'li', className ? { className } : {},
+    const renderNote = (note, className = '') => el('li', className ? { className } : {},
         note.description,
-        note.target ? el('div', { className: 'note-target' }, note.target) : null,
+        note.target ? el('ul', { className: 'compact' }, el('li', { className: 'note-target' }, note.target)) : null,
         note.advice ? el('div', { className: 'note-advice' }, el('strong', {}, t.adviceLabel), ' ', note.advice) : null,
-        note.related ? renderNote(note.related, 'note-related') : null
+        note.related ? el('ul', { className: 'compact' }, renderNote(note.related, 'note-related')) : null
     );
     if (notes.length) summary.append(el('ul', { className: 'compact notes' }, notes.map(note =>
         typeof note === 'string' ? el('li', {}, note) : renderNote(note)

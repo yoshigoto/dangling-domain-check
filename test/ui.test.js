@@ -232,11 +232,22 @@ test('親の NS ごとの状態と未確認を両言語の概要に表示する'
         const text = textContent(summary);
         const notes = summary.children.find(child => child.attributes.className === 'compact notes');
         const parentNote = notes.children[0];
-        const relatedNote = parentNote.children[2];
-        const affectedNameservers = relatedNote.children.find(child => child.attributes?.className === 'note-target');
-        assert.equal(parentNote.children[0], t.notes.nameserverChecks(parentNote.children[1].children[0]).description);
+        const parentTargetList = parentNote.children.find(child =>
+            child.attributes?.className === 'compact' && child.children[0].attributes?.className === 'note-target'
+        );
+        const relatedList = parentNote.children.find(child =>
+            child.attributes?.className === 'compact' && child.children[0].attributes?.className === 'note-related'
+        );
+        const relatedNote = relatedList.children[0];
+        const affectedTargetList = relatedNote.children.find(child => child.attributes?.className === 'compact');
+        const affectedNameservers = affectedTargetList.children[0];
+        assert.equal(parentNote.children[0], t.notes.nameserverChecks(parentTargetList.children[0].children[0]).description);
+        assert.equal(parentTargetList.children[0].tag, 'li');
+        assert.equal(parentTargetList.children[0].attributes.className, 'note-target');
+        assert.equal(relatedNote.tag, 'li');
         assert.equal(relatedNote.attributes.className, 'note-related');
         assert.equal(relatedNote.children[0], t.notes.zoneNameservers(t.zoneReasons.ZONE_NS_UNREACHABLE, '').description);
+        assert.equal(affectedNameservers.attributes.className, 'note-target');
         assert.ok(affectedNameservers.children[0].includes('ns-child.example.com'));
         assert.ok(!affectedNameservers.children[0].includes('ns2.example.com'));
         assert.ok(text.includes(t.zoneAdvice.ZONE_NS_UNREACHABLE));
@@ -366,9 +377,11 @@ test('異常メモは説明とインデントした対象を別々に表示す�
             zone: { apex: 'example.com', reason: 'ZONE_LAME', childStatus: 'TIMEOUT' }
         }, t, element, severity => severity);
         const notes = summary.children.find(child => child.attributes.className === 'compact notes');
-        const [description, target] = notes.children[0].children;
+        const [description, targets] = notes.children[0].children;
+        const target = targets.children[0];
         assert.equal(description, t.notes.zoneLame('example.com', 'TIMEOUT').description);
         assert.equal(target.attributes.className, 'note-target');
+        assert.equal(target.tag, 'li');
         assert.equal(target.children[0], 'example.com');
     }
 });
