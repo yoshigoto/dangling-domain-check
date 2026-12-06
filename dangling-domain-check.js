@@ -273,8 +273,12 @@ function requestHttpStatus(hostname, scheme, address, signal, dependencies = {})
                 const chunks = [];
                 let length = 0;
                 const done = () => {
-                    response.destroy();
                     finish({ status: 'RESPONSE', statusCode, body: Buffer.concat(chunks).toString('utf8') });
+                    response.destroy();
+                };
+                const failed = error => {
+                    finish({ status: 'ERROR', error: httpError(error, signal) });
+                    response.destroy();
                 };
                 response.on('data', chunk => {
                     const remaining = HTTP_FINGERPRINT_BODY_BYTES - length;
@@ -283,8 +287,8 @@ function requestHttpStatus(hostname, scheme, address, signal, dependencies = {})
                     if (length >= HTTP_FINGERPRINT_BODY_BYTES) done();
                 });
                 response.once('end', done);
-                response.once('aborted', done);
-                response.once('error', done);
+                response.once('aborted', () => failed());
+                response.once('error', failed);
             });
         } catch (error) {
             finish({ status: 'ERROR', error: httpError(error, signal) });
