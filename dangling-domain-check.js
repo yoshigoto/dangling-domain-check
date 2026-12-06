@@ -853,7 +853,7 @@ async function collectMailReferences(target, targetRegistrable, ctx, references,
             break;
         }
         spfVisited.add(name);
-        spfLookups++;
+        if (name !== target) spfLookups++;
         const spf = (await walk(name, 'TXT')).map(txtRecordText).find(text => /^v=spf1(?:\s|$)/i.test(text));
         if (!spf) continue;
         const { includes, others } = parseSpfRecord(spf);
