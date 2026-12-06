@@ -137,7 +137,7 @@
 
     <h3 id="about-title">判定のしかた</h3>
     <ul id="about-list" class="notes">
-        <li>入力したドメイン名が属するゾーンの NS レコード (親ゾーン側の委任情報と子ゾーン側の NS レコード)、入力したドメイン名と www の CNAME レコードを集めます。</li>
+        <li>入力したドメイン名が属するゾーンの NS レコード (親ゾーン側の委任情報と子ゾーン側の NS レコード)、入力したドメイン名と www の CNAME レコード、入力したドメイン名の MX レコード、SPF レコード (include と redirect をたどります)、DMARC レコードの報告先 (rua / ruf) を集めます。</li>
         <li>参照先のドメイン名から、Public Suffix List で登録単位のドメイン名 (例: ns1.old-example.co.jp → old-example.co.jp) を求め、ルートゾーンから委任をたどって状態を確認します。</li>
         <li>RDAP に対応しているレジストリでは、登録状態と有効期限も確認します。RDAP がない TLD (.jp など) は DNS の結果だけで判定します。</li>
         <li>NXDOMAIN でも、登録の停止 (hold) などで DNS から除かれているだけの場合があります。判定は「可能性」を示すもので、登録できるかどうかはレジストラで確認してください。</li>
@@ -216,7 +216,7 @@ const MESSAGES = {
             detail: '説明', type: '種類', owner: '参照元の名前', value: '参照先', registrable: '登録単位', targetState: '参照先の状態',
             zone: 'ゾーン', nameservers: 'ネームサーバー'
         },
-        refType: { TARGET: '入力した名前', NS_PARENT: 'NS (親ゾーン側)', NS_CHILD: 'NS (子ゾーン側)', NS_SUBZONE: 'NS (サブゾーンの委任)', CNAME: 'CNAME' },
+        refType: { TARGET: '入力した名前', NS_PARENT: 'NS (親ゾーン側)', NS_CHILD: 'NS (子ゾーン側)', NS_SUBZONE: 'NS (サブゾーンの委任)', CNAME: 'CNAME', MX: 'MX', SPF: 'SPF', DMARC: 'DMARC (報告先)' },
         dnsStatus: {
             DELEGATED: '委任あり', NXDOMAIN: '存在しない (NXDOMAIN)', NOT_DELEGATED: '委任なし',
             LAME: '委任先を確認できず', UNKNOWN: '確認できず'
@@ -244,6 +244,9 @@ const MESSAGES = {
             NS_CHILD: 'ゾーンの NS レコードからこのドメイン名のネームサーバーを外してください。',
             NS_SUBZONE: 'サブゾーンの委任 (親ゾーンにあるサブゾーンの NS レコード) からこのドメイン名のネームサーバーを外してください。',
             CNAME: 'CNAME レコードを削除するか、参照先を変更してください。',
+            MX: 'MX レコードを削除するか、参照先のメールサーバーを変更してください。',
+            SPF: 'SPF レコード (TXT) からこのドメイン名を参照する include などの指定を外してください。',
+            DMARC: 'DMARC レコードの rua / ruf からこのドメイン名の報告先を外してください。',
             TARGET: '入力したドメイン名の登録状態を確認し、必要なら更新してください。',
             RECLAIM: 'すぐに外せない場合は、参照先のドメイン名を自分で登録 (再取得) することも検討してください。',
             RENEW_TARGET: '入力したドメイン名の有効期限を確認し、更新してください。',
@@ -263,6 +266,8 @@ const MESSAGES = {
             rdapDisabled: 'このサーバーでは RDAP の確認を無効にしています。',
             zoneNameservers: (apex, reason, servers) => `${apex}: ${reason} 問題のあるネームサーバー: ${servers}`,
             delegationsSkipped: count => `調べるサブゾーンの数の上限を超えたため、${count} 件の委任は調べていません。`,
+            mailFailed: names => `次のレコードを取得できませんでした: ${names.join(', ')}`,
+            spfLookupLimit: 'SPF の include / redirect が 10 回を超えたため、それ以降はたどっていません。',
             subdomains: info => `サブドメイン: ${info.candidates} 件の名前のうち ${info.checked} 件の CNAME レコードを調べました${info.ct.source ? ` (CT ログ: ${info.ct.source})` : ''}。`,
             subdomainsFailed: failures => `DNS の状態を確認できなかった名前: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
             subdomainsSkipped: count => `調べるサブドメインの数の上限を超えたため、${count} 件は調べていません。`,
@@ -340,7 +345,7 @@ const MESSAGES = {
             detail: 'Details', type: 'Type', owner: 'Owner name', value: 'Target', registrable: 'Registrable domain', targetState: 'Target status',
             zone: 'Zone', nameservers: 'Name servers'
         },
-        refType: { TARGET: 'Input name', NS_PARENT: 'NS (parent side)', NS_CHILD: 'NS (child side)', NS_SUBZONE: 'NS (subzone delegation)', CNAME: 'CNAME' },
+        refType: { TARGET: 'Input name', NS_PARENT: 'NS (parent side)', NS_CHILD: 'NS (child side)', NS_SUBZONE: 'NS (subzone delegation)', CNAME: 'CNAME', MX: 'MX', SPF: 'SPF', DMARC: 'DMARC (report address)' },
         dnsStatus: {
             DELEGATED: 'Delegated', NXDOMAIN: 'Does not exist (NXDOMAIN)', NOT_DELEGATED: 'Not delegated',
             LAME: 'Delegated servers could not be checked', UNKNOWN: 'Unknown'
@@ -367,6 +372,9 @@ const MESSAGES = {
             NS_PARENT: 'Remove the name servers in this domain from the parent zone NS records (delegation), using your registrar or DNS provider control panel.',
             NS_CHILD: 'Remove the name servers in this domain from the zone NS records.',
             NS_SUBZONE: 'Remove the name servers in this domain from the subzone delegation (the subzone NS records in its parent zone).',
+            MX: 'Remove the MX record or change it to point to another mail server.',
+            SPF: 'Remove the include (or other mechanism) that refers to this domain from the SPF record (TXT).',
+            DMARC: 'Remove the report address in this domain from rua / ruf in the DMARC record.',
             CNAME: 'Delete the CNAME record or change its target.',
             TARGET: 'Check the registration of the input domain and renew it if necessary.',
             RECLAIM: 'If you cannot remove the reference soon, consider registering the referenced domain yourself.',
@@ -387,6 +395,8 @@ const MESSAGES = {
             rdapDisabled: 'RDAP lookups are disabled on this server.',
             zoneNameservers: (apex, reason, servers) => `${apex}: ${reason} Affected name servers: ${servers}`,
             delegationsSkipped: count => `${count} subzone delegation(s) were not checked because the limit was exceeded.`,
+            mailFailed: names => `Could not retrieve these records: ${names.join(', ')}`,
+            spfLookupLimit: 'SPF include / redirect references were followed up to 10 lookups; the rest were not checked.',
             subdomains: info => `Subdomains: checked the CNAME records of ${info.checked} of ${info.candidates} names${info.ct.source ? ` (CT log: ${info.ct.source})` : ''}.`,
             subdomainsFailed: failures => `Could not determine DNS status for: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
             subdomainsSkipped: count => `${count} subdomain(s) were not checked because the limit on the number of subdomains was exceeded.`,
@@ -442,7 +452,7 @@ if (isEnglish) {
         if (element) element.textContent = value;
     });
     const aboutItems = [
-        'Collects the NS records of the zone that contains the input name (the parent-side delegation and the child-side NS records) and the CNAME records of the input name and its www name.',
+        'Collects the NS records of the zone that contains the input name (the parent-side delegation and the child-side NS records) the CNAME records of the input name and its www name, and the MX records, SPF record (following include and redirect) and DMARC report addresses (rua / ruf) of the input name.',
         'Finds the registrable domain of each referenced name using the Public Suffix List (for example, ns1.old-example.co.jp → old-example.co.jp), and checks its status by following delegations from the root zone.',
         'For registries with RDAP, also checks the registration status and expiration date. TLDs without RDAP (such as .jp) are judged by DNS results only.',
         'NXDOMAIN can also mean that the domain is registered but removed from DNS, for example because it is on hold. The results show possibilities; check with a registrar whether a domain can actually be registered.',
@@ -508,6 +518,8 @@ function renderSummary(result) {
         notes.push(note(result.zone.apex, result.zone.childStatus));
     }
     if (result.skippedDelegations > 0) notes.push(t.notes.delegationsSkipped(result.skippedDelegations));
+    if (result.mail?.failed?.length) notes.push(t.notes.mailFailed(result.mail.failed.map(item => `${item.name} (${item.type})`)));
+    if (result.mail?.spfLookupLimitReached) notes.push(t.notes.spfLookupLimit);
     if (result.incomplete) notes.push(t.notes.incomplete);
     if (result.queryLimitExceeded) notes.push(t.notes.queryLimit);
     if (result.aborted) notes.push(t.notes.aborted);

@@ -27,8 +27,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MAX_QUERIES_PER_CHECK = 1000;
 const CHECK_TIMEOUT_MS = 60000;
 // 1 回の検査で調べる登録単位のドメイン数の上限。
-const MAX_REGISTRABLE_DOMAINS = 20;
+const MAX_REGISTRABLE_DOMAINS = 30;
 const MAX_CNAME_CHAIN = 8;
+// SPF の include と redirect をたどって TXT レコードを問い合わせる回数の上限 (RFC 7208 の DNS 問い合わせ数の上限と同じ)。
+const SPF_MAX_LOOKUPS = 10;
 // サブドメインも調べる場合の上限。調べる名前が増えるため、DNS メッセージ数と登録単位のドメイン数の上限を広げる。
 const MAX_SUBDOMAINS = 100;
 const MAX_QUERIES_WITH_SUBDOMAINS = 2500;
@@ -665,7 +667,107 @@ async function collectReferences(target, ctx) {
     const zoneStart = zone.apex && apexReferral?.zone === zone.apex
         ? { zone: zone.apex, candidates: apexReferral.candidates }
         : null;
-    return { zone, references, targetRegistrable, zoneStart };
+    const mail = await collectMailReferences(target, targetRegistrable, ctx, references, zoneStart);
+    return { zone, references, targetRegistrable, zoneStart, mail };
+}
+
+function txtRecordText(data) {
+    return (Array.isArray(data) ? data : [data])
+        .map(part => Buffer.isBuffer(part) || part instanceof Uint8Array ? Buffer.from(part).toString('utf8') : String(part ?? ''))
+        .join('');
+}
+
+// SPF や DMARC に書かれたドメイン名。マクロ (%{...}) を含む名前は問い合わせ時に決まるため対象外とする。
+function normalizeRecordDomain(value) {
+    const raw = String(value || '').trim();
+    if (!raw || raw.includes('%')) return '';
+    // _spf.example.com のように、ホスト名ではない名前にはアンダースコアが使われる。
+    const name = normalizeDnsName(raw.replace(/(?:\/\d+)?(?:\/\/\d+)?$/, ''));
+    if (!name || name.length > 253 || !name.includes('.')) return '';
+    return name.split('.').every(label => /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/i.test(label)) ? name : '';
+}
+
+// SPF レコード (RFC 7208) から、他のドメイン名を参照する機構と修飾子を取り出す。
+function parseSpfRecord(text) {
+    const includes = [];
+    const others = [];
+    for (const term of text.trim().split(/\s+/).slice(1)) {
+        const match = /^[+\-~?]?(include|a|mx|exists|ptr):(.+)$/i.exec(term) || /^(redirect|exp)=(.+)$/i.exec(term);
+        if (!match) continue;
+        const domain = normalizeRecordDomain(match[2]);
+        if (!domain) continue;
+        const kind = match[1].toLowerCase();
+        if (kind === 'include' || kind === 'redirect') includes.push(domain);
+        else others.push(domain);
+    }
+    return { includes, others };
+}
+
+// DMARC レコード (RFC 7489) の rua と ruf に書かれた報告先のドメイン名を取り出す。
+function parseDmarcRecord(text) {
+    const domains = [];
+    for (const tag of text.split(';')) {
+        const [key, ...rest] = tag.split('=');
+        if (!['rua', 'ruf'].includes(key.trim().toLowerCase())) continue;
+        for (const uri of rest.join('=').split(',')) {
+            const match = /^\s*mailto:[^@\s]+@([^!\s]+)/i.exec(uri);
+            const domain = match ? normalizeRecordDomain(match[1]) : '';
+            if (domain) domains.push(domain);
+        }
+    }
+    return domains;
+}
+
+// 入力した名前の MX レコード、SPF レコード (include・redirect をたどる)、DMARC の報告先が参照するドメイン名を集める。
+// 失効したドメイン名を第三者が取得すると、メールの受信、なりすましメールの送信、DMARC 報告の受信ができてしまう。
+async function collectMailReferences(target, targetRegistrable, ctx, references, zoneStart) {
+    const failed = [];
+    const walk = async (name, qType) => {
+        if (ctx.signal?.aborted) return [];
+        const result = await walkFromRoot(name, qType, ctx,
+            zoneStart && isSubdomainOrEqual(name, zoneStart.zone) ? zoneStart : null);
+        if (result.outcome === 'ERROR') failed.push({ name, type: qType, error: result.error || 'ERROR' });
+        return result.outcome === 'ANSWER' ? result.records : [];
+    };
+    const addReference = (type, owner, value) => {
+        if (!references.some(reference => reference.type === type && reference.owner === owner && reference.value === value)) {
+            references.push({ type, owner, value });
+        }
+    };
+
+    for (const record of await walk(target, 'MX')) {
+        const exchange = normalizeDnsName(record?.exchange || '');
+        // 「.」を指す MX (null MX, RFC 7505) はメールを受け付けないことを示すため参照ではない。
+        if (exchange && exchange !== '.') addReference('MX', target, exchange);
+    }
+
+    const spfQueue = [target];
+    const spfVisited = new Set();
+    let spfLookups = 0;
+    let spfLookupLimitReached = false;
+    while (spfQueue.length > 0) {
+        const name = spfQueue.shift();
+        if (spfVisited.has(name)) continue;
+        if (spfLookups >= SPF_MAX_LOOKUPS) {
+            spfLookupLimitReached = true;
+            break;
+        }
+        spfVisited.add(name);
+        spfLookups++;
+        const spf = (await walk(name, 'TXT')).map(txtRecordText).find(text => /^v=spf1(?:\s|$)/i.test(text));
+        if (!spf) continue;
+        const { includes, others } = parseSpfRecord(spf);
+        [...includes, ...others].forEach(domain => addReference('SPF', name, domain));
+        spfQueue.push(...includes);
+    }
+
+    // DMARC レコードがない場合は組織ドメイン (ここでは登録単位のドメイン名) のレコードが使われる。
+    const dmarcNames = [...new Set([target, targetRegistrable].filter(Boolean).map(name => `_dmarc.${name}`))];
+    for (const name of dmarcNames) {
+        const dmarc = (await walk(name, 'TXT')).map(txtRecordText).find(text => /^v=DMARC1\s*(?:;|$)/i.test(text));
+        if (dmarc) parseDmarcRecord(dmarc).forEach(domain => addReference('DMARC', name, domain));
+    }
+    return { failed, spfLookupLimitReached };
 }
 
 // CNAME の連鎖をたどり、それぞれの参照を references に追加する。zoneStart のゾーン内の名前は、そのゾーンの権威サーバーから問い合わせる。
@@ -1102,7 +1204,7 @@ async function checkDomain(target, dependencies = {}) {
     const lookup = dependencies.lookupRdap || lookupRdap;
     const now = dependencies.now ? dependencies.now() : Date.now();
 
-    const { zone, references, targetRegistrable, zoneStart } = await collectReferences(target, ctx);
+    const { zone, references, targetRegistrable, zoneStart, mail } = await collectReferences(target, ctx);
     const subdomains = enumerate ? await enumerateSubdomains(target, zoneStart, ctx, references, dependencies) : null;
     const { delegations, skipped: skippedDelegations } = await checkDelegations(ctx, zone.apex, targetRegistrable, references);
     references.forEach(reference => {
@@ -1149,6 +1251,7 @@ async function checkDomain(target, dependencies = {}) {
         target,
         targetRegistrable,
         zone,
+        mail,
         delegations,
         skippedDelegations,
         references,
@@ -1159,6 +1262,7 @@ async function checkDomain(target, dependencies = {}) {
         severity: overall,
         rdapEnabled,
         incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0
+            || mail.failed.length > 0 || mail.spfLookupLimitReached
             || skippedDelegations > 0 || zone.skippedNameservers > 0 || delegations.some(item => item.skippedNameservers > 0)
             || subdomains?.skipped > 0 || subdomains?.failed.length > 0
             || subdomains?.ct.status === 'ERROR' || subdomains?.ct.partial === true

@@ -507,6 +507,56 @@ test('サブゾーンの委任先のネームサーバーを 1 台ずつ確認�
     assert.equal(result.severity, 'danger');
 });
 
+test('MX・SPF・DMARC が参照するドメイン名を集め、失効を調べる', async () => {
+    const { dependencies } = healthyWorld({
+        exampleRecords: [
+            { type: 'MX', name: 'example.com', data: { preference: 10, exchange: 'mx.gone-mail.com' } },
+            { type: 'TXT', name: 'example.com', data: ['v=spf1 include:_spf.dns-host.net a:web.gone-a.com/24 ', 'exists:%{i}.macro.com -all'] },
+            { type: 'TXT', name: 'example.com', data: ['google-site-verification=xyz'] },
+            { type: 'TXT', name: '_dmarc.example.com', data: ['v=DMARC1; p=reject; rua=mailto:dmarc@reports.gone-report.com!10m,mailto:a@example.com'] }
+        ]
+    });
+    const query = dependencies.queryDirectlyUDP;
+    dependencies.queryDirectlyUDP = async (name, serverIp, ...rest) => {
+        if (serverIp === '203.0.113.53' && name === '_spf.dns-host.net' && rest[1] === 'TXT') {
+            return { rcode: 'NOERROR', flags: 0x400, answers: [{ type: 'TXT', name, data: [Buffer.from('v=spf1 include:spf.gone-spf.com ~all')] }], authorities: [], additionals: [] };
+        }
+        return query(name, serverIp, ...rest);
+    };
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    const pick = type => result.references.filter(reference => reference.type === type).map(({ owner, value }) => `${owner}>${value}`);
+
+    assert.deepEqual(pick('MX'), ['example.com>mx.gone-mail.com']);
+    assert.deepEqual(pick('SPF'), ['example.com>_spf.dns-host.net', 'example.com>web.gone-a.com', '_spf.dns-host.net>spf.gone-spf.com']);
+    assert.deepEqual(pick('DMARC'), ['_dmarc.example.com>reports.gone-report.com', '_dmarc.example.com>example.com']);
+    const domains = byDomain(result);
+    for (const [domain, type] of [['gone-mail.com', 'MX'], ['gone-a.com', 'SPF'], ['gone-spf.com', 'SPF'], ['gone-report.com', 'DMARC']]) {
+        assert.equal(domains[domain].severity, 'danger', domain);
+        assert.deepEqual(domains[domain].referenceTypes, [type], domain);
+    }
+    assert.equal(result.severity, 'danger');
+    assert.deepEqual(result.mail, { failed: [], spfLookupLimitReached: false });
+    assert.equal(result.incomplete, false);
+});
+
+test('null MX は参照として扱わず、SPF の include は上限までたどる', async () => {
+    const spfChain = Array.from({ length: 12 }, (_, index) => ({
+        type: 'TXT', name: `s${index}.example.com`, data: [`v=spf1 include:s${index + 1}.example.com -all`]
+    }));
+    const { dependencies } = healthyWorld({
+        exampleRecords: [
+            { type: 'MX', name: 'example.com', data: { preference: 0, exchange: '.' } },
+            { type: 'TXT', name: 'example.com', data: ['v=spf1 include:s0.example.com -all'] },
+            ...spfChain
+        ]
+    });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+
+    assert.ok(!result.references.some(reference => reference.type === 'MX'));
+    assert.equal(result.mail.spfLookupLimitReached, true);
+    assert.equal(result.incomplete, true);
+});
+
 test('RDAP の結果で判定を補う', async () => {
     const { dependencies } = healthyWorld({
         exampleNs: ['ns1.dns-host.net', 'ns1.old-dns.net', 'ns1.held-dns.net']
