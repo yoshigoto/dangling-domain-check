@@ -756,7 +756,10 @@ async function collectReferences(target, ctx) {
 
     const cnameStarts = [target];
     if (zone.apex === target) cnameStarts.push(`www.${target}`);
-    const cnameChecks = { failed: [] };
+    const cnameChecks = { failed: [], skipped: [] };
+    if (!zone.apex && zone.targetOutcome === 'ERROR') {
+        cnameChecks.skipped.push({ name: `www.${target}`, reason: 'ZONE_UNKNOWN' });
+    }
     for (const start of cnameStarts) {
         const status = await followCnameChain(start, ctx, references);
         if (!status.complete) cnameChecks.failed.push({ name: start, error: status.error });
@@ -1436,6 +1439,7 @@ async function checkDomain(target, dependencies = {}) {
         rdapEnabled,
         registrationIncomplete: skippedDomains.length > 0 || domains.some(domain => domain.registrationStatus === 'UNKNOWN'),
         incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0
+            || zone.targetOutcome === 'ERROR'
             || domains.some(domain => domain.rdap.status === 'ERROR')
             || mail.failed.length > 0 || mail.spfLookupLimitReached || cnameChecks.failed.length > 0
             || skippedDelegations > 0 || zone.skippedNameservers > 0 || delegations.some(item => item.skippedNameservers > 0)

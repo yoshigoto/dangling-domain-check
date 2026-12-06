@@ -210,12 +210,15 @@ test('既定の CNAME 確認失敗は両言語の概要に名前と理由を表�
             target: 'example.com',
             incomplete: true,
             registrationIncomplete: true,
-            cnameChecks: { failed: [{ name: 'www.example.com', error: 'TIMEOUT' }] }
+            zone: { targetOutcome: 'ERROR', targetError: 'TIMEOUT' },
+            cnameChecks: { failed: [{ name: 'www.example.com', error: 'TIMEOUT' }], skipped: [{ name: 'www.example.com', reason: 'ZONE_UNKNOWN' }] }
         }, t, element, severity => severity));
         assert.ok(text.includes(t.notes.incomplete));
         assert.ok(text.includes(t.notes.registrationIncomplete));
         assert.ok(text.includes('www.example.com'));
         assert.ok(text.includes('TIMEOUT'));
+        assert.ok(text.includes(t.notes.zoneLookupFailed('TIMEOUT')));
+        assert.ok(text.includes(t.notes.cnameChecksSkipped(['www.example.com'])));
     }
 });
 
