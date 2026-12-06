@@ -760,7 +760,7 @@ async function collectReferences(target, ctx) {
     const cnameStarts = [target];
     if (zone.apex === target) cnameStarts.push(`www.${target}`);
     const cnameChecks = { failed: [], skipped: [] };
-    if (!zone.apex && zone.targetOutcome === 'ERROR') {
+    if (zone.apex !== target && zone.targetOutcome === 'ERROR') {
         cnameChecks.skipped.push({ name: `www.${target}`, reason: 'ZONE_UNKNOWN' });
     }
     for (const start of cnameStarts) {

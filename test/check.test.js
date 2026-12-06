@@ -123,6 +123,56 @@ test('最初の NS 探索に失敗した場合、ゾーンと www の未確認�
     assert.equal(world.queries.some(query => query.includes('|www.example.com|A')), false);
 });
 
+test('親ゾーンの委任後に NS 探索が失敗した場合も www を未確認とする', async () => {
+    const world = healthyWorld({
+        exampleRecords: [{ type: 'A', name: 'dev.example.com', data: '192.0.2.9' }]
+    });
+    const query = world.dependencies.queryDirectlyUDP;
+    let failed = false;
+    world.dependencies.queryDirectlyUDP = async (name, serverIp, cache, qType, options) => {
+        if (!failed && name === 'dev.example.com' && serverIp === '198.51.100.10' && qType === 'NS') {
+            failed = true;
+            return { error: 'TIMEOUT', name, serverIp, qType };
+        }
+        return query(name, serverIp, cache, qType, options);
+    };
+    const result = await checkDomain('dev.example.com', { ...world.dependencies, now: () => NOW });
+    assert.equal(result.zone.apex, 'example.com');
+    assert.equal(result.zone.targetError, 'TIMEOUT');
+    assert.deepEqual(result.cnameChecks.skipped, [{ name: 'www.dev.example.com', reason: 'ZONE_UNKNOWN' }]);
+    assert.equal(result.incomplete, true);
+    assert.equal(world.queries.some(query => query.includes('|www.dev.example.com|A')), false);
+});
+
+test('NS 探索が成功して入力名がゾーン頂点でなければ www は未確認にしない', async () => {
+    const world = healthyWorld({
+        exampleRecords: [{ type: 'A', name: 'dev.example.com', data: '192.0.2.9' }]
+    });
+    const result = await checkDomain('dev.example.com', { ...world.dependencies, now: () => NOW });
+    assert.equal(result.zone.apex, 'example.com');
+    assert.notEqual(result.zone.targetOutcome, 'ERROR');
+    assert.deepEqual(result.cnameChecks.skipped, []);
+});
+
+test('入力名への委任後に NS 探索が失敗しても www を検査する', async () => {
+    const world = healthyWorld();
+    const query = world.dependencies.queryDirectlyUDP;
+    let failed = false;
+    world.dependencies.queryDirectlyUDP = async (name, serverIp, cache, qType, options) => {
+        if (!failed && name === 'example.com' && serverIp === '198.51.100.10' && qType === 'NS') {
+            failed = true;
+            return { error: 'TIMEOUT', name, serverIp, qType };
+        }
+        return query(name, serverIp, cache, qType, options);
+    };
+    const result = await checkDomain('example.com', { ...world.dependencies, now: () => NOW });
+    assert.equal(result.zone.apex, 'example.com');
+    assert.equal(result.zone.targetError, 'TIMEOUT');
+    assert.deepEqual(result.cnameChecks.skipped, []);
+    assert.ok(world.queries.some(query => query.includes('|www.example.com|A')));
+    assert.equal(result.incomplete, true);
+});
+
 test('NS のドメインが DNS に存在せず登録状態が不明の場合は warning とする', async () => {
     // old-dns.net は net ゾーンに委任がなく NXDOMAIN になる。NS 名も解決できない。
     const { dependencies } = buildWorld({
