@@ -239,12 +239,13 @@ const MESSAGES = {
         },
         targetOutcomeUnknown: '確認できず',
         notes: {
-            incomplete: '検査を途中で打ち切ったため、結果は不完全です。',
+            incomplete: '未確認の項目があるため、結果は不完全です。',
             queryLimit: 'DNS メッセージ送信数の上限に達しました。',
             aborted: '制限時間内に完了しませんでした。',
             skipped: '調べるドメイン名の数の上限を超えたため、次のドメイン名は調べていません: ',
             childStatus: (apex, status) => `${apex} の権威サーバーから NS レコードを取得できませんでした (${status})。`,
-            zoneLame: (apex, status) => `${apex} は親ゾーンから委任されていますが、委任先のネームサーバーが権威を持って応答しませんでした (${status})。DNS 事業者側でゾーンが削除されている場合、第三者が同じ名前のゾーンを作成して乗っ取れる可能性があります。不要な委任は親ゾーンから削除してください。一時的な通信障害の可能性もあります。`,
+            zoneLame: (apex, status) => `${apex} の委任先の一部または全部が権威を持って応答しませんでした (${status})。DNS 事業者側でゾーンが削除されている場合、第三者が同じ名前のゾーンを作成して乗っ取れる可能性があります。不要な委任は親ゾーンから削除してください。一時的な通信障害の可能性もあります。`,
+            nameserverChecks: checks => `親ゾーンの委任先: ${checks.map(({ name, status, error }) => `${name}: ${{ AUTHORITATIVE: '権威応答あり', NO_AUTHORITY: '権威応答なし', UNKNOWN: '未確認' }[status] || status}${error ? ` (${error})` : ''}`).join(', ')}`,
             rdapDisabled: 'このサーバーでは RDAP の確認を無効にしています。',
             subdomains: info => `サブドメイン: ${info.candidates} 件の名前のうち ${info.checked} 件の CNAME レコードを調べました${info.ct.source ? ` (CT ログ: ${info.ct.source})` : ''}。`,
             subdomainsFailed: failures => `DNS の状態を確認できなかった名前: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
@@ -347,12 +348,13 @@ const MESSAGES = {
         },
         targetOutcomeUnknown: 'Unknown',
         notes: {
-            incomplete: 'The check was stopped before completion. The results are incomplete.',
+            incomplete: 'Some items were not checked. The results are incomplete.',
             queryLimit: 'The DNS message limit was reached.',
             aborted: 'The check did not finish within the time limit.',
             skipped: 'The domain limit was exceeded, so these domains were not checked: ',
             childStatus: (apex, status) => `Could not get NS records from the name servers of ${apex} (${status}).`,
-            zoneLame: (apex, status) => `${apex} is delegated by its parent zone, but the delegated name servers did not respond authoritatively (${status}). If the zone was deleted at the DNS provider, a third party may be able to create a zone with the same name and take it over. Remove unneeded delegations from the parent zone. A temporary network failure is also possible.`,
+            zoneLame: (apex, status) => `Some or all name servers delegated for ${apex} did not respond authoritatively (${status}). If the zone was deleted at the DNS provider, a third party may be able to create a zone with the same name and take it over. Remove unneeded delegations from the parent zone. A temporary network failure is also possible.`,
+            nameserverChecks: checks => `Parent-side name servers: ${checks.map(({ name, status, error }) => `${name}: ${{ AUTHORITATIVE: 'authoritative response', NO_AUTHORITY: 'no authoritative response', UNKNOWN: 'not checked' }[status] || status}${error ? ` (${error})` : ''}`).join(', ')}`,
             rdapDisabled: 'RDAP lookups are disabled on this server.',
             subdomains: info => `Subdomains: checked the CNAME records of ${info.checked} of ${info.candidates} names${info.ct.source ? ` (CT log: ${info.ct.source})` : ''}.`,
             subdomainsFailed: failures => `Could not determine DNS status for: ${failures.map(({ name, error }) => `${name} (${error})`).join(', ')}`,
@@ -465,10 +467,14 @@ function renderSummary(result) {
             ` / ${t.zoneApex}: `, el('span', { className: 'mono' }, result.zone?.apex || t.zoneApexUnknown))
     );
     const notes = [];
-    if (result.zone?.apex && result.zone.childStatus && result.zone.childStatus !== 'ANSWER') {
-        const note = result.zone.reason === 'ZONE_LAME' ? t.notes.zoneLame : t.notes.childStatus;
-        notes.push(note(result.zone.apex, result.zone.childStatus));
+    if (result.zone?.apex && result.zone.reason === 'ZONE_LAME') {
+        const failures = result.zone.nameserverChecks?.filter(check => check.status === 'NO_AUTHORITY')
+            .map(check => `${check.name}: ${check.error}`).join(', ');
+        notes.push(t.notes.zoneLame(result.zone.apex, failures || result.zone.childStatus));
+    } else if (result.zone?.apex && result.zone.childStatus && result.zone.childStatus !== 'ANSWER') {
+        notes.push(t.notes.childStatus(result.zone.apex, result.zone.childStatus));
     }
+    if (result.zone?.nameserverChecks?.length) notes.push(t.notes.nameserverChecks(result.zone.nameserverChecks));
     if (result.incomplete) notes.push(t.notes.incomplete);
     if (result.queryLimitExceeded) notes.push(t.notes.queryLimit);
     if (result.aborted) notes.push(t.notes.aborted);

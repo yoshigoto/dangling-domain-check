@@ -77,3 +77,40 @@ test('HTTP 検査結果は両言語で notes 配下の翻訳を使って描画�
         assert.ok(textContent(empty).includes(t.notes.noHttpCandidates));
     }
 });
+
+test('部分的な委任先の失敗と未確認の NS 名を両言語の概要に表示する', () => {
+    const messagesSource = html.match(/const MESSAGES = ([\s\S]*?);\nconst t =/)?.[1];
+    const summarySource = html.match(/^function renderSummary\(result\) \{([\s\S]*?)^\}/m)?.[1];
+    assert.ok(messagesSource);
+    assert.ok(summarySource);
+    const messages = new Function(`return (${messagesSource});`)();
+    for (const language of ['ja', 'en']) {
+        const t = messages[language];
+        const renderSummary = new Function('result', 't', 'el', 'badge', `
+            function renderSummary(result) {${summarySource}}
+            return renderSummary(result);
+        `);
+        const result = {
+            severity: 'warning', target: 'example.com', incomplete: true,
+            zone: {
+                apex: 'example.com', childStatus: 'ANSWER', reason: 'ZONE_LAME',
+                nameserverChecks: [
+                    { name: 'ns1.example.com', status: 'AUTHORITATIVE', error: null },
+                    { name: 'ns2.example.com', status: 'NO_AUTHORITY', error: 'TIMEOUT' },
+                    { name: 'ns3.example.com', status: 'UNKNOWN', error: 'SERVER_ATTEMPT_LIMIT' }
+                ]
+            }
+        };
+        const element = (tag, attributes, ...children) => {
+            const node = el(tag, attributes, ...children);
+            node.append = child => node.children.push(child);
+            return node;
+        };
+        const text = textContent(renderSummary(result, t, element, severity => severity));
+        assert.ok(text.includes(t.notes.incomplete));
+        assert.ok(text.includes('ns1.example.com'));
+        assert.ok(text.includes('ns2.example.com: TIMEOUT'));
+        assert.ok(text.includes('ns3.example.com'));
+        assert.ok(text.includes(language === 'ja' ? '未確認' : 'not checked'));
+    }
+});

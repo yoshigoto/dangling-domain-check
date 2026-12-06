@@ -310,6 +310,67 @@ test('委任されたゾーンの権威サーバーが応答しない場合は�
     assert.ok(result.domains.every(domain => domain.severity === 'ok'));
 });
 
+test('親の NS 名ごとに監査し、一部の委任先だけが無応答でも警告する', async () => {
+    const world = buildWorld({
+        comDelegations: { 'example.com': [
+            { ns: 'ns1.example.com', ip: '198.51.100.10' },
+            { ns: 'ns2.example.com', ip: '198.51.100.11' }
+        ] },
+        extraZones: [exampleZone([
+            { type: 'NS', name: 'example.com', data: 'ns1.example.com' },
+            { type: 'NS', name: 'example.com', data: 'ns2.example.com' }
+        ])]
+    });
+    const result = await checkDomain('example.com', { ...world.dependencies, now: () => NOW });
+
+    assert.deepEqual(result.zone.nameserverChecks, [
+        { name: 'ns1.example.com', status: 'AUTHORITATIVE', error: null },
+        { name: 'ns2.example.com', status: 'NO_AUTHORITY', error: 'TIMEOUT' }
+    ]);
+    assert.equal(result.zone.childStatus, 'ANSWER');
+    assert.equal(result.zone.reason, 'ZONE_LAME');
+    assert.equal(result.severity, 'warning');
+    assert.equal(result.incomplete, false);
+});
+
+test('同じ NS 名のアドレスは権威応答があるまで試し、上限で残ったものは未確認にする', async () => {
+    const records = [
+        { ns: 'ns1.example.com', ip: '198.51.100.11' },
+        { ns: 'ns1.example.com', ip: '198.51.100.10' },
+        { ns: 'ns2.example.com', ip: '198.51.100.12' },
+        { ns: 'ns2.example.com', ip: '198.51.100.13' },
+        { ns: 'ns2.example.com', ip: '198.51.100.14' }
+    ];
+    const world = buildWorld({
+        comDelegations: { 'example.com': records },
+        extraZones: [exampleZone([{ type: 'NS', name: 'example.com', data: 'ns1.example.com' }])]
+    });
+    const result = await checkDomain('example.com', { ...world.dependencies, now: () => NOW });
+
+    assert.deepEqual(result.zone.nameserverChecks, [
+        { name: 'ns1.example.com', status: 'AUTHORITATIVE', error: null },
+        { name: 'ns2.example.com', status: 'UNKNOWN', error: 'SERVER_ATTEMPT_LIMIT' }
+    ]);
+    assert.equal(result.zone.severity, undefined);
+    assert.equal(result.incomplete, true);
+});
+
+test('NS の問い合わせ数の上限を超えた名前は未確認とし、権威応答なしと区別する', async () => {
+    const names = Array.from({ length: 7 }, (_, i) => `ns${i}.example.com`);
+    const world = buildWorld({
+        comDelegations: { 'example.com': names.map((ns, i) => ({ ns, ip: `198.51.100.${10 + i}` })) },
+        extraZones: names.map((ns, i) => ({
+            name: 'example.com', ip: `198.51.100.${10 + i}`,
+            records: [{ type: 'NS', name: 'example.com', data: ns }]
+        }))
+    });
+    const result = await checkDomain('example.com', { ...world.dependencies, now: () => NOW });
+    assert.equal(result.zone.nameserverChecks.filter(check => check.status === 'AUTHORITATIVE').length, 6);
+    assert.deepEqual(result.zone.nameserverChecks[6], { name: names[6], status: 'UNKNOWN', error: 'SERVER_ATTEMPT_LIMIT' });
+    assert.equal(result.incomplete, true);
+    assert.equal(result.zone.severity, undefined);
+});
+
 function subZoneWorld({ glue }) {
     return buildWorld({
         comDelegations: { 'example.com': [{ ns: 'ns.example.com', ip: '198.51.100.10' }] },
@@ -343,8 +404,34 @@ test('委任先が権威を持たずに NS を返す場合は、ゾーンを提�
     const result = await checkDomain('sub.example.com', { ...dependencies, now: () => NOW });
 
     assert.equal(result.zone.childStatus, 'NOT_AUTHORITATIVE');
+    assert.deepEqual(result.zone.nameserverChecks, [{ name: 'ns.sub.example.com', status: 'NO_AUTHORITY', error: 'NOT_AUTHORITATIVE' }]);
     assert.equal(result.zone.reason, 'ZONE_LAME');
     assert.equal(result.severity, 'warning');
+});
+
+test('NS が NODATA でも権威応答があれば委任先を正常に確認したとする', async () => {
+    const world = buildWorld({
+        comDelegations: { 'example.com': [{ ns: 'ns.example.com', ip: '198.51.100.10' }] },
+        extraZones: [exampleZone()]
+    });
+    const result = await checkDomain('example.com', { ...world.dependencies, now: () => NOW });
+    assert.equal(result.zone.childStatus, 'NODATA');
+    assert.deepEqual(result.zone.nameserverChecks, [{ name: 'ns.example.com', status: 'AUTHORITATIVE', error: null }]);
+    assert.equal(result.zone.severity, undefined);
+    assert.equal(result.incomplete, false);
+});
+
+test('glue のない NS 名の解決数の上限を超えた名前は未確認とする', async () => {
+    const names = Array.from({ length: 5 }, (_, i) => `ns${i}.example.com`);
+    const world = buildWorld({
+        comDelegations: { 'example.com': names.map(ns => ({ ns })) },
+        extraZones: [exampleZone([{ type: 'NS', name: 'example.com', data: names[0] }])],
+        nameserverAddresses: Object.fromEntries(names.map(name => [name, ['198.51.100.10']]))
+    });
+    const result = await checkDomain('example.com', { ...world.dependencies, now: () => NOW });
+    assert.equal(result.zone.nameserverChecks.filter(check => check.status === 'AUTHORITATIVE').length, 4);
+    assert.deepEqual(result.zone.nameserverChecks[4], { name: names[4], status: 'UNKNOWN', error: 'NS_RESOLUTION_LIMIT' });
+    assert.equal(result.incomplete, true);
 });
 
 test('ネームサーバー名の解決中に中断された場合は、ゾーンを lame とは判定しない', async () => {
@@ -357,6 +444,7 @@ test('ネームサーバー名の解決中に中断された場合は、ゾー�
     const result = await checkDomain('sub.example.com', { ...dependencies, signal: controller.signal, now: () => NOW });
 
     assert.equal(result.zone.childStatus, 'ABORTED');
+    assert.deepEqual(result.zone.nameserverChecks, [{ name: 'ns.other-host.net', status: 'UNKNOWN', error: 'ABORTED' }]);
     assert.equal(result.zone.severity, undefined);
     assert.equal(result.aborted, true);
     assert.equal(result.incomplete, true);
@@ -375,6 +463,8 @@ test('apex の NS をルートからたどり直す途中で失敗した場合�
     assert.equal(result.zone.apex, 'sub.example.com');
     assert.equal(result.zone.childStatus, 'TIMEOUT');
     assert.equal(result.zone.severity, undefined);
+    assert.deepEqual(result.zone.nameserverChecks, [{ name: 'ns.sub.example.com', status: 'UNKNOWN', error: 'NOT_REACHED' }]);
+    assert.equal(result.incomplete, true);
 });
 
 test('ゾーンの確認が中断された場合は、lame とは判定しない', () => {

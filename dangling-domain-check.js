@@ -435,6 +435,69 @@ function buildReferralCandidates(nsRecords, additionals, delegatedZone, serverZo
     return { nsNames, candidates: [...addressed, ...glueless] };
 }
 
+async function auditDelegatedNameservers(referral, ctx, reached) {
+    let attempts = 0;
+    let gluelessResolutions = 0;
+    const results = [];
+    for (const name of referral.nsNames) {
+        const unknown = error => ({ name, status: 'UNKNOWN', error });
+        if (!reached || ctx.signal?.aborted || ctx.queryBudget.exhausted) {
+            results.push(unknown(!reached ? 'NOT_REACHED' : ctx.signal?.aborted ? 'ABORTED' : 'QUERY_LIMIT_EXCEEDED'));
+            continue;
+        }
+        if (attempts >= MAX_SERVER_ATTEMPTS_PER_STEP) {
+            results.push(unknown('SERVER_ATTEMPT_LIMIT'));
+            continue;
+        }
+        let addresses = referral.candidates.filter(candidate => candidate.nsName === name && candidate.ip).map(candidate => candidate.ip);
+        if (addresses.length === 0) {
+            if (gluelessResolutions >= MAX_GLUELESS_NS_PER_STEP) {
+                results.push(unknown('NS_RESOLUTION_LIMIT'));
+                continue;
+            }
+            gluelessResolutions++;
+            addresses = await ctx.resolveNs(name);
+            if (ctx.signal?.aborted || ctx.queryBudget.exhausted) {
+                results.push(unknown(ctx.signal?.aborted ? 'ABORTED' : 'QUERY_LIMIT_EXCEEDED'));
+                continue;
+            }
+            if (addresses.length === 0) {
+                results.push({ name, status: 'NO_AUTHORITY', error: 'NO_NS_ADDRESS' });
+                continue;
+            }
+        }
+        addresses = [...new Set(addresses)];
+        let error = 'NO_SERVER_ADDRESS';
+        let checked = 0;
+        let authoritative = false;
+        for (const ip of addresses.slice(0, 2)) {
+            if (ctx.signal?.aborted || ctx.queryBudget.exhausted || attempts >= MAX_SERVER_ATTEMPTS_PER_STEP) break;
+            attempts++;
+            checked++;
+            const response = await ctx.query(referral.zone, ip, ctx.cache, 'NS', {});
+            if (response?.error === 'ABORTED' || response?.error === 'QUERY_LIMIT_EXCEEDED') {
+                error = response.error;
+                break;
+            }
+            if (response?.error) error = response.error;
+            else if (response?.rcode && !['NOERROR', 'NXDOMAIN'].includes(response.rcode)) error = response.rcode;
+            else if ((response?.flags & AUTHORITATIVE_ANSWER) !== 0) {
+                authoritative = true;
+                break;
+            } else error = 'NOT_AUTHORITATIVE';
+        }
+        if (authoritative) results.push({ name, status: 'AUTHORITATIVE', error: null });
+        else if (error === 'ABORTED' || error === 'QUERY_LIMIT_EXCEEDED' || ctx.signal?.aborted || ctx.queryBudget.exhausted) {
+            results.push(unknown(ctx.signal?.aborted ? 'ABORTED' : ctx.queryBudget.exhausted ? 'QUERY_LIMIT_EXCEEDED' : error));
+        } else if (checked < addresses.length) {
+            results.push(unknown('SERVER_ATTEMPT_LIMIT'));
+        } else {
+            results.push({ name, status: 'NO_AUTHORITY', error });
+        }
+    }
+    return results;
+}
+
 // ルートから委任をたどり、NXDOMAIN・NODATA・委任先の無応答を区別して返す。
 // start ({ zone, candidates }) を渡すと、ルートではなくそのゾーンの権威サーバーから始める。
 async function walkFromRoot(queryName, qType, ctx, start = null) {
@@ -488,6 +551,9 @@ async function walkFromRoot(queryName, qType, ctx, start = null) {
 // DNS 事業者側でゾーンが削除されていれば、同じ名前のゾーンを第三者が作成して乗っ取れる可能性がある。
 // 中断や上限による未確認は、不完全な結果として別に示すため、ここでは判定しない。
 function evaluateZone(zone) {
+    if (zone.nameserverChecks?.some(check => check.status === 'NO_AUTHORITY')) {
+        return { severity: 'warning', reason: 'ZONE_LAME' };
+    }
     const status = zone.childStatus;
     if (!zone.apex || !status || ['ANSWER', 'NODATA', 'CNAME', 'ABORTED', 'QUERY_LIMIT_EXCEEDED', 'MAX_DEPTH'].includes(status)) return {};
     return { severity: 'warning', reason: 'ZONE_LAME' };
@@ -504,6 +570,7 @@ async function collectReferences(target, ctx) {
         apex: null,
         parentZone: null,
         parentNs: [],
+        nameserverChecks: [],
         childNs: [],
         childStatus: null,
         targetOutcome: nsWalk.outcome,
@@ -533,9 +600,11 @@ async function collectReferences(target, ctx) {
                 type: 'NS_CHILD', owner: zone.apex, value: nsName
             }));
         }
+        zone.nameserverChecks = await auditDelegatedNameservers(apexReferral, ctx, apexReached);
     }
 
-    if (apexReached && !ctx.signal?.aborted && !ctx.queryBudget.exhausted) {
+    if (apexReached && ((!ctx.signal?.aborted && !ctx.queryBudget.exhausted)
+        || zone.nameserverChecks.some(check => check.status === 'NO_AUTHORITY'))) {
         Object.assign(zone, evaluateZone(zone));
     }
 
@@ -1038,6 +1107,7 @@ async function checkDomain(target, dependencies = {}) {
         severity: overall,
         rdapEnabled,
         incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0
+            || zone.nameserverChecks.some(check => check.status === 'UNKNOWN')
             || subdomains?.skipped > 0 || subdomains?.failed.length > 0
             || subdomains?.ct.status === 'ERROR' || subdomains?.ct.partial === true
             || httpChecks?.skipped > 0 || httpChecks?.failed.length > 0,
