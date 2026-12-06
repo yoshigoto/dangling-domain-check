@@ -281,7 +281,17 @@ test('既定の CNAME 確認失敗は両言語の概要に名前と理由を表�
             registrationIncomplete: true,
             skippedDomains: ['other.example.com'],
             zone: { targetOutcome: 'ERROR', targetError: 'TIMEOUT' },
-            cnameChecks: { failed: [{ name: 'www.example.com', error: 'TIMEOUT' }], skipped: [{ name: 'www.example.com', reason: 'ZONE_UNKNOWN' }] }
+            cnameChecks: { failed: [{ name: 'www.example.com', error: 'TIMEOUT' }], skipped: [{ name: 'www.example.com', reason: 'ZONE_UNKNOWN' }] },
+            subdomains: {
+                candidates: 1,
+                checked: 0,
+                failed: [{
+                    name: 'bad.example.com',
+                    error: 'TIMEOUT',
+                    sources: [{ type: 'REQUESTED' }, { type: 'CT_LOG', provider: 'crt.sh' }]
+                }],
+                ct: { status: 'OK', source: 'crt.sh' }
+            }
         }, t, element, severity => severity));
         assert.ok(text.includes(t.notes.incomplete));
         assert.ok(text.includes(t.notes.registrationIncomplete));
@@ -294,6 +304,13 @@ test('既定の CNAME 確認失敗は両言語の概要に名前と理由を表�
         const skippedDomains = t.notes.skipped(['other.example.com']);
         assert.ok(text.includes(skippedDomains.description));
         assert.ok(text.includes(skippedDomains.target));
+        const failedSubdomains = t.notes.subdomainsFailed([{
+            name: 'bad.example.com',
+            error: 'TIMEOUT',
+            sources: [{ type: 'REQUESTED' }, { type: 'CT_LOG', provider: 'crt.sh' }]
+        }]);
+        assert.ok(text.includes(failedSubdomains.description));
+        assert.ok(text.includes(failedSubdomains.target));
     }
 });
 

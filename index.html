@@ -287,7 +287,18 @@ const MESSAGES = {
             zoneLookupFailed: error => `入力した名前のゾーンを特定するための DNS 問い合わせに失敗しました (${error})。`,
             cnameChecksSkipped: names => ({ description: '入力した名前がゾーン頂点か確認できなかったため、次の名前は調べていません:', target: names.join(', ') }),
             subdomains: info => `サブドメイン: ${info.candidates} 件の名前のうち ${info.checked} 件の CNAME レコードを調べました${info.ct.source ? ` (CT ログ: ${info.ct.source})` : ''}。`,
-            subdomainsFailed: failures => ({ description: 'DNS の状態を確認できなかった名前:', target: failures.map(({ name, error }) => `${name} (${error})`).join(', ') }),
+            subdomainsFailed: failures => ({
+                description: 'DNS の状態を確認できなかった名前:',
+                target: failures.map(({ name, error, sources = [] }) => {
+                    const sourceNames = sources.map(source => source.type === 'REQUESTED'
+                        ? 'ユーザー指定'
+                        : source.type === 'CT_LOG'
+                            ? `CT ログ${source.provider ? ` (${source.provider})` : ''}`
+                            : source.type
+                    ).join(' / ');
+                    return `${name} (${error}${sourceNames ? `; 情報源: ${sourceNames}` : ''})`;
+                }).join(', ')
+            }),
             subdomainsSkipped: count => `調べるサブドメインの数の上限を超えたため、${count} 件は調べていません。`,
             ctPartial: 'CT ログの一部しか取得できなかったため、見つからないサブドメインがあります。',
             ctError: detail => `CT ログを取得できなかったため、サブドメインを調べられませんでした (${detail || '-'})。`,
@@ -434,7 +445,18 @@ const MESSAGES = {
             zoneLookupFailed: error => `The DNS query to identify the target's zone failed (${error}).`,
             cnameChecksSkipped: names => ({ description: 'The target could not be confirmed as a zone apex, so these names were not checked:', target: names.join(', ') }),
             subdomains: info => `Subdomains: checked the CNAME records of ${info.checked} of ${info.candidates} names${info.ct.source ? ` (CT log: ${info.ct.source})` : ''}.`,
-            subdomainsFailed: failures => ({ description: 'Could not determine DNS status for:', target: failures.map(({ name, error }) => `${name} (${error})`).join(', ') }),
+            subdomainsFailed: failures => ({
+                description: 'Could not determine DNS status for:',
+                target: failures.map(({ name, error, sources = [] }) => {
+                    const sourceNames = sources.map(source => source.type === 'REQUESTED'
+                        ? 'user-specified'
+                        : source.type === 'CT_LOG'
+                            ? `CT log${source.provider ? ` (${source.provider})` : ''}`
+                            : source.type
+                    ).join(' / ');
+                    return `${name} (${error}${sourceNames ? `; sources: ${sourceNames}` : ''})`;
+                }).join(', ')
+            }),
             subdomainsSkipped: count => `${count} subdomain(s) were not checked because the limit on the number of subdomains was exceeded.`,
             ctPartial: 'Only part of the CT log could be retrieved, so some subdomains may not be found.',
             ctError: detail => `Could not retrieve the CT log, so subdomains were not checked (${detail || '-'}).`,

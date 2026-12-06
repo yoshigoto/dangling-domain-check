@@ -1117,8 +1117,43 @@ test('サブドメインの DNS 問い合わせ失敗は失敗名を示し、不
     });
 
     assert.equal(result.subdomains.checked, 0);
-    assert.deepEqual(result.subdomains.failed, [{ name: 'timeout.example.com', error: 'TIMEOUT' }]);
+    assert.deepEqual(result.subdomains.failed, [{
+        name: 'timeout.example.com', error: 'TIMEOUT', sources: [{ type: 'REQUESTED' }]
+    }]);
     assert.equal(result.incomplete, true);
+});
+
+test('DNS 確認失敗の名前ごとに指定入力と CT ログの情報源を保持する', async () => {
+    const world = healthyWorld();
+    const query = world.dependencies.queryDirectlyUDP;
+    world.dependencies.queryDirectlyUDP = async (name, serverIp, cache, qType, options) => {
+        if (['both.example.com', 'ct-only.example.com'].includes(name) && qType === 'A') {
+            return { error: 'TIMEOUT', name, serverIp, qType };
+        }
+        return query(name, serverIp, cache, qType, options);
+    };
+    const result = await checkDomain('example.com', {
+        ...world.dependencies,
+        requestedSubdomains: ['both.example.com'],
+        useCt: true,
+        lookupCt: async () => ({
+            status: 'OK', source: 'crt.sh', names: ['both.example.com', 'ct-only.example.com']
+        }),
+        now: () => NOW
+    });
+
+    assert.deepEqual(result.subdomains.failed, [
+        {
+            name: 'both.example.com',
+            error: 'TIMEOUT',
+            sources: [{ type: 'REQUESTED' }, { type: 'CT_LOG', provider: 'crt.sh' }]
+        },
+        {
+            name: 'ct-only.example.com',
+            error: 'TIMEOUT',
+            sources: [{ type: 'CT_LOG', provider: 'crt.sh' }]
+        }
+    ]);
 });
 
 test('CT ログを取得できない場合は不完全な結果とし、無効の場合は使わない', async () => {

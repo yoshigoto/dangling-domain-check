@@ -117,7 +117,7 @@ test('subdomains と ct は入力したドメイン名の下の名前と真偽�
             candidates: 1,
             checked: 0,
             skipped: 0,
-            failed: [{ name: 'a.example.com', error: 'NO_NS_ADDRESS' }],
+            failed: [{ name: 'a.example.com', error: 'NO_NS_ADDRESS', sources: [{ type: 'REQUESTED' }] }],
             ct: { status: 'NOT_REQUESTED' }
         });
         assert.equal(result.incomplete, true);
@@ -140,7 +140,7 @@ test('最大長に近い名前を100件含む有効なリクエストを受け�
             candidates: 1,
             checked: 0,
             skipped: 0,
-            failed: [{ name: longName, error: 'NO_NS_ADDRESS' }],
+            failed: [{ name: longName, error: 'NO_NS_ADDRESS', sources: [{ type: 'REQUESTED' }] }],
             ct: { status: 'NOT_REQUESTED' }
         });
     }, { subdomainCheckEnabled: true });

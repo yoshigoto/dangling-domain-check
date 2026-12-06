@@ -1340,7 +1340,18 @@ async function enumerateSubdomains(target, zoneStart, ctx, references, dependenc
         }
     }
 
-    const candidates = [...new Set([...(dependencies.requestedSubdomains || []), ...ctNames])].filter(name => name !== target);
+    const sourcesByName = new Map();
+    const addCandidateSource = (name, source) => {
+        if (name === target) return;
+        const sources = sourcesByName.get(name) || [];
+        if (!sources.some(existing => existing.type === source.type && existing.provider === source.provider)) {
+            sources.push(source);
+        }
+        sourcesByName.set(name, sources);
+    };
+    (dependencies.requestedSubdomains || []).forEach(name => addCandidateSource(name, { type: 'REQUESTED' }));
+    ctNames.forEach(name => addCandidateSource(name, { type: 'CT_LOG', provider: ct.source || null }));
+    const candidates = [...sourcesByName.keys()];
     const selected = candidates.slice(0, MAX_SUBDOMAINS);
     // 並行して調べても結果の順序が変わらないよう、名前ごとの参照を集めてから、候補の順に統合する。
     const found = await runWithConcurrency(selected, PROBE_CONCURRENCY, async name => {
@@ -1355,7 +1366,9 @@ async function enumerateSubdomains(target, zoneStart, ctx, references, dependenc
         known.add(key);
         references.push(reference);
     }
-    const failed = found.filter(item => !item.complete).map(({ name, error }) => ({ name, error }));
+    const failed = found.filter(item => !item.complete).map(({ name, error }) => ({
+        name, error, sources: sourcesByName.get(name)
+    }));
     return {
         candidates: candidates.length,
         checked: found.length - failed.length,
