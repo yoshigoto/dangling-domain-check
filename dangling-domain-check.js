@@ -583,7 +583,10 @@ const FAILED_NAMESERVER_STATUSES = ['LAME', 'UNREACHABLE', 'NO_ADDRESS'];
 
 function evaluateDelegation({ childStatus = null, nameserverChecks = [] }) {
     if (childStatus && INTERRUPTED_STATUSES.includes(childStatus)) return {};
-    if (childStatus && !['ANSWER', 'NODATA', 'CNAME'].includes(childStatus)) return { severity: 'warning', reason: 'ZONE_LAME' };
+    if (childStatus && !['ANSWER', 'NODATA', 'CNAME'].includes(childStatus)
+        && !nameserverChecks.some(server => server.status === 'OK')) {
+        return { severity: 'warning', reason: 'ZONE_LAME' };
+    }
     if (!childStatus && nameserverChecks.length > 0
         && nameserverChecks.every(server => FAILED_NAMESERVER_STATUSES.includes(server.status))) {
         return { severity: 'warning', reason: 'ZONE_LAME' };
