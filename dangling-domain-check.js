@@ -584,7 +584,7 @@ const FAILED_NAMESERVER_STATUSES = ['LAME', 'UNREACHABLE', 'NO_ADDRESS'];
 function evaluateDelegation({ childStatus = null, nameserverChecks = [] }) {
     if (childStatus && INTERRUPTED_STATUSES.includes(childStatus)) return {};
     if (childStatus && !['ANSWER', 'NODATA', 'CNAME'].includes(childStatus)
-        && !nameserverChecks.some(server => server.status === 'OK')) {
+        && !nameserverChecks.some(server => server.status === 'OK' || server.status === 'UNKNOWN')) {
         return { severity: 'warning', reason: 'ZONE_LAME' };
     }
     if (!childStatus && nameserverChecks.length > 0
@@ -639,6 +639,9 @@ async function checkZoneNameserver(zoneName, nsName, glueAddresses, ctx) {
         // 到達できないアドレスより、lame の応答を返したアドレスの結果を優先して示す。
         if (!result || classified.status === 'LAME') result = { nsName, ip, ...classified };
     }
+    if (ordered.length > MAX_ADDRESSES_PER_NAMESERVER) {
+        return { nsName, status: 'UNKNOWN', error: 'ADDRESS_LIMIT' };
+    }
     return result;
 }
 
@@ -659,6 +662,12 @@ async function checkZoneNameservers(zoneName, candidates, ctx) {
     const childOnly = [...new Set(servers.flatMap(server => server.nameservers || []))].filter(nsName => !glue.has(nsName));
     const room = Math.max(0, MAX_NAMESERVERS_PER_ZONE - servers.length);
     servers.push(...await check(childOnly.slice(0, room), 'CHILD'));
+    servers.push(...parentNames.slice(MAX_NAMESERVERS_PER_ZONE).map(nsName => ({
+        side: 'PARENT', nsName, status: 'UNKNOWN', error: 'NAMESERVER_LIMIT'
+    })));
+    servers.push(...childOnly.slice(room).map(nsName => ({
+        side: 'CHILD', nsName, status: 'UNKNOWN', error: 'NAMESERVER_LIMIT'
+    })));
     return {
         servers: servers.map(({ nameservers, ...server }) => server),
         skipped: Math.max(0, parentNames.length - MAX_NAMESERVERS_PER_ZONE) + Math.max(0, childOnly.length - room)
@@ -677,7 +686,6 @@ async function checkDelegations(ctx, apex, targetRegistrable, references) {
     })));
     const delegations = await runWithConcurrency(selected, PROBE_CONCURRENCY, async delegation => {
         const item = { zone: delegation.zone, parentZone: delegation.parentZone, nameservers: delegation.nsNames, nameserverChecks: [] };
-        if (ctx.signal?.aborted || ctx.queryBudget.exhausted) return item;
         const { servers, skipped } = await checkZoneNameservers(delegation.zone, delegation.candidates, ctx);
         item.nameserverChecks = servers;
         servers.filter(server => server.side === 'CHILD').forEach(server => references.push({
@@ -732,7 +740,12 @@ async function collectReferences(target, ctx) {
         }
     }
 
-    if (apexReached && !ctx.signal?.aborted && !ctx.queryBudget.exhausted) {
+    if (zone.apex && !apexReached) {
+        zone.nameserverChecks = zone.parentNs.map(nsName => ({
+            side: 'PARENT', nsName, status: 'UNKNOWN',
+            error: ctx.signal?.aborted ? 'ABORTED' : ctx.queryBudget.exhausted ? 'QUERY_LIMIT_EXCEEDED' : 'NOT_REACHED'
+        }));
+    } else if (apexReached) {
         const { servers, skipped } = await checkZoneNameservers(zone.apex, apexReferral.candidates, ctx);
         zone.nameserverChecks = servers;
         if (skipped > 0) zone.skippedNameservers = skipped;
@@ -1413,6 +1426,8 @@ async function checkDomain(target, dependencies = {}) {
         incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0
             || mail.failed.length > 0 || mail.spfLookupLimitReached
             || skippedDelegations > 0 || zone.skippedNameservers > 0 || delegations.some(item => item.skippedNameservers > 0)
+            || zone.nameserverChecks.some(server => server.status === 'UNKNOWN')
+            || delegations.some(item => item.nameserverChecks.some(server => server.status === 'UNKNOWN'))
             || subdomains?.skipped > 0 || subdomains?.failed.length > 0
             || subdomains?.ct.status === 'ERROR' || subdomains?.ct.partial === true
             || httpChecks?.skipped > 0 || httpChecks?.failed.length > 0,

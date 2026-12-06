@@ -260,7 +260,7 @@ const MESSAGES = {
         },
         targetOutcomeUnknown: '確認できず',
         notes: {
-            incomplete: '検査を途中で打ち切ったため、結果は不完全です。',
+            incomplete: '未確認の項目があるため、結果は不完全です。',
             queryLimit: 'DNS メッセージ送信数の上限に達しました。',
             aborted: '制限時間内に完了しませんでした。',
             skipped: '調べるドメイン名の数の上限を超えたため、次のドメイン名は調べていません: ',
@@ -268,6 +268,7 @@ const MESSAGES = {
             zoneLame: (apex, status) => `${apex} は親ゾーンから委任されていますが、委任先のネームサーバーが権威を持って応答しませんでした (${status})。DNS 事業者側でゾーンが削除されている場合、第三者が同じ名前のゾーンを作成して乗っ取れる可能性があります。不要な委任は親ゾーンから削除してください。一時的な通信障害の可能性もあります。`,
             rdapDisabled: 'このサーバーでは RDAP の確認を無効にしています。',
             zoneNameservers: (apex, reason, servers) => `${apex}: ${reason} 問題のあるネームサーバー: ${servers}`,
+            nameserverChecks: servers => `親ゾーンの委任先: ${servers}`,
             delegationsSkipped: count => `調べるサブゾーンの数の上限を超えたため、${count} 件の委任は調べていません。`,
             mailFailed: names => `次のレコードを取得できませんでした: ${names.join(', ')}`,
             spfLookupLimit: 'SPF の include / redirect が 10 回を超えたため、それ以降はたどっていません。',
@@ -394,7 +395,7 @@ const MESSAGES = {
         },
         targetOutcomeUnknown: 'Unknown',
         notes: {
-            incomplete: 'The check was stopped before completion. The results are incomplete.',
+            incomplete: 'Some items were not checked. The results are incomplete.',
             queryLimit: 'The DNS message limit was reached.',
             aborted: 'The check did not finish within the time limit.',
             skipped: 'The domain limit was exceeded, so these domains were not checked: ',
@@ -402,6 +403,7 @@ const MESSAGES = {
             zoneLame: (apex, status) => `${apex} is delegated by its parent zone, but the delegated name servers did not respond authoritatively (${status}). If the zone was deleted at the DNS provider, a third party may be able to create a zone with the same name and take it over. Remove unneeded delegations from the parent zone. A temporary network failure is also possible.`,
             rdapDisabled: 'RDAP lookups are disabled on this server.',
             zoneNameservers: (apex, reason, servers) => `${apex}: ${reason} Affected name servers: ${servers}`,
+            nameserverChecks: servers => `Parent-side name servers: ${servers}`,
             delegationsSkipped: count => `${count} subzone delegation(s) were not checked because the limit was exceeded.`,
             mailFailed: names => `Could not retrieve these records: ${names.join(', ')}`,
             spfLookupLimit: 'SPF include / redirect references were followed up to 10 lookups; the rest were not checked.',
@@ -527,6 +529,8 @@ function renderSummary(result) {
         const note = zoneReason === 'ZONE_LAME' ? t.notes.zoneLame : t.notes.childStatus;
         notes.push(note(result.zone.apex, result.zone.childStatus));
     }
+    const parentServers = (result.zone?.nameserverChecks || []).filter(server => server.side === 'PARENT');
+    if (parentServers.length) notes.push(t.notes.nameserverChecks(parentServers.map(nameserverStatusText).join(', ')));
     if (result.skippedDelegations > 0) notes.push(t.notes.delegationsSkipped(result.skippedDelegations));
     if (result.mail?.failed?.length) notes.push(t.notes.mailFailed(result.mail.failed.map(item => `${item.name} (${item.type})`)));
     if (result.mail?.spfLookupLimitReached) notes.push(t.notes.spfLookupLimit);

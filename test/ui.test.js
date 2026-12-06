@@ -122,3 +122,42 @@ test('サブゾーンの委任は判定の重い順に、ネームサーバー�
     assert.ok(text.includes('[ok]'));
     assert.deepEqual(renderDelegations({ delegations: [] }, t, el, badge, renderDetails), []);
 });
+
+test('親の NS ごとの状態と未確認を両言語の概要に表示する', () => {
+    const messagesSource = html.match(/const MESSAGES = ([\s\S]*?);\nconst t =/)?.[1];
+    const summarySource = html.match(/^function renderSummary\(result\) \{[\s\S]*?^\}/m)?.[0];
+    const statusSource = html.match(/^function nameserverStatusText\(server\) \{[\s\S]*?^\}/m)?.[0];
+    assert.ok(messagesSource && summarySource && statusSource);
+    const messages = new Function(`return (${messagesSource});`)();
+    for (const language of ['ja', 'en']) {
+        const t = messages[language];
+        const renderSummary = new Function('result', 't', 'el', 'badge', `
+            ${statusSource}
+            ${summarySource}
+            return renderSummary(result);
+        `);
+        const result = {
+            severity: 'caution', target: 'example.com', incomplete: true,
+            zone: {
+                apex: 'example.com', childStatus: 'ANSWER', reason: 'ZONE_NS_UNREACHABLE',
+                nameserverChecks: [
+                    { side: 'PARENT', nsName: 'ns1.example.com', status: 'OK' },
+                    { side: 'PARENT', nsName: 'ns2.example.com', status: 'UNREACHABLE', error: 'TIMEOUT' },
+                    { side: 'PARENT', nsName: 'ns3.example.com', status: 'UNKNOWN', error: 'NAMESERVER_LIMIT' }
+                ]
+            }
+        };
+        const element = (tag, attributes, ...children) => {
+            const node = el(tag, attributes, ...children);
+            node.append = child => node.children.push(child);
+            return node;
+        };
+        const text = textContent(renderSummary(result, t, element, severity => severity));
+        assert.ok(text.includes(t.notes.incomplete));
+        assert.ok(text.includes('ns1.example.com'));
+        assert.ok(text.includes('ns2.example.com'));
+        assert.ok(text.includes('TIMEOUT'));
+        assert.ok(text.includes('ns3.example.com'));
+        assert.ok(text.includes(t.nsCheckStatus.UNKNOWN));
+    }
+});
