@@ -1237,6 +1237,7 @@ function findTakeoverService(hostname) {
 // 参照先のドメイン自体が存在しない場合は、登録単位のドメインの判定で扱うため、ここでは判定しない。
 // 連鎖の途中の名前は別名にすぎないため、内部かどうかは入力したドメインの登録単位と比べる。
 function evaluateCnameReference(reference, registrableDnsStatus, targetRegistrable) {
+    if (reference.targetOutcome === 'CNAME_LOOP') return { severity: 'warning', reason: 'CNAME_LOOP' };
     if (reference.targetOutcome !== 'NXDOMAIN' || registrableDnsStatus === 'NXDOMAIN' || registrableDnsStatus === 'TLD_NOT_FOUND') return {};
     const service = findTakeoverService(reference.value);
     if (service) return { severity: 'warning', reason: 'TAKEOVER_SERVICE', service };

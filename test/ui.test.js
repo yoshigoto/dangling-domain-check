@@ -111,6 +111,23 @@ test('既知サービスの NXDOMAIN は両言語で要確認の参照として�
     }
 });
 
+test('CNAME 循環を両言語で設定異常として表示する', () => {
+    const messagesSource = html.match(/const MESSAGES = ([\s\S]*?);\nconst t =/)?.[1];
+    const source = ['renderDetails', 'renderDanglingCnames']
+        .map(name => html.match(new RegExp(`^function ${name}\\([\\s\\S]*?^\\}`, 'm'))?.[0]);
+    assert.ok(messagesSource && source.every(Boolean));
+    const messages = new Function(`return (${messagesSource});`)();
+    const render = new Function('result', 't', 'el', 'badge', `${source.join('\n')}\nreturn renderDanglingCnames(result);`);
+    for (const language of ['ja', 'en']) {
+        const t = messages[language];
+        const text = textContent(render({ references: [{
+            type: 'CNAME', owner: 'a.example.com', value: 'b.example.com', severity: 'warning', reason: 'CNAME_LOOP'
+        }] }, t, el, severity => severity));
+        assert.ok(text.includes(t.cnameReasons.CNAME_LOOP));
+        assert.ok(text.includes(t.cnameAdvice.CNAME_LOOP));
+    }
+});
+
 const delegationSource = ['nameserverStatusText', 'renderDelegations']
     .map(name => html.match(new RegExp(`^function ${name}\\([\\s\\S]*?^\\}`, 'm'))?.[0]);
 assert.ok(delegationSource.every(Boolean));

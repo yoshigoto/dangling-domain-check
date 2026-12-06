@@ -217,6 +217,28 @@ test('同じドメイン内で参照先が NXDOMAIN の CNAME は caution とす
     assert.equal(result.severity, 'caution');
 });
 
+test('既定と指定サブドメインの CNAME 循環は設定異常として警告する', async () => {
+    for (const [start, other, requestedSubdomains] of [
+        ['www.example.com', 'alias.example.com', []],
+        ['shop.example.com', 'shop.example.com', ['shop.example.com']]
+    ]) {
+        const world = healthyWorld({
+            wwwTarget: start === 'www.example.com' ? other : 'cdn.dns-host.net',
+            exampleRecords: start === other
+                ? [{ type: 'CNAME', name: start, data: start }]
+                : [{ type: 'CNAME', name: other, data: start }]
+        });
+        const result = await checkDomain('example.com', { ...world.dependencies, requestedSubdomains, now: () => NOW });
+        const loop = result.references.find(reference => reference.reason === 'CNAME_LOOP');
+        assert.equal(loop?.targetOutcome, 'CNAME_LOOP');
+        assert.equal(loop.severity, 'warning');
+        assert.equal(result.severity, 'warning');
+        assert.equal(result.incomplete, false);
+        assert.deepEqual(result.cnameChecks.failed, []);
+        if (result.subdomains) assert.deepEqual(result.subdomains.failed, []);
+    }
+});
+
 test('CNAME の連鎖では、参照先が内部かどうかを入力したドメイン名と比べて判定する', async () => {
     const aliasZone = target => ({
         name: 'alias-host.net', ip: '203.0.113.60',
