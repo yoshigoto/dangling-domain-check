@@ -180,6 +180,8 @@ curl -s -X POST -H 'Content-Type: application/json' \
 
 応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`。ネームサーバーごとの確認結果 `nameserverChecks` を含みます)、入力した名前と既定の `www` の CNAME 連鎖の確認結果 (`cnameChecks`。失敗した名前と理由 `failed`、未検査の候補 `skipped` を含みます)、サブゾーンの委任の確認結果 (`delegations`)、MX / TXT レコードの取得に失敗した名前と SPF の上限に達したかどうか (`mail`)、集めた参照 (`references`。要確認の CNAME には `severity`、`reason`、該当する場合は `service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数、DNS 問い合わせに失敗した名前 (`failed`。各項目の `sources` に `REQUESTED` (API で指定) または `CT_LOG` と取得元の `provider` が入ります)、CT ログの取得状況 (`subdomains`) も含まれます。同じ名前が API 指定と CT ログの両方にあれば、`sources` に両方が入ります。`http: true` の場合は、CNAME 参照元の HTTP/HTTPS 状態 (`httpChecks`) も含まれます。対象サービスの `fingerprint.matched` は本文の一致で `true`、両方の本文を確認して不一致なら `false`、一致がなく片方以上の本文が未確認なら `null` です。一致時の `scheme` は、4xx・5xx 応答を優先します。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`SUBDOMAIN_CHECK_DISABLED`、`HTTP_CHECK_DISABLED`、`HTTP_CHECK_NOT_ALLOWED`、`RATE_LIMITED`、`BUSY` など) で返します。
 
+検査が時間切れで中断された場合、応答の `abortedAt` に中断時に実行していた処理段階 (`ZONE_LOOKUP`、`SUBDOMAIN_CHECKS`、`HTTP_CHECKS` など) が含まれます。
+
 ## 制限
 
 - 1 回の検査で送信する DNS メッセージは 1,000 件まで、調べる登録単位のドメイン名は 30 件まで、検査時間は 60 秒までです。サブドメインを調べる場合は、DNS メッセージが 2,500 件まで、登録単位のドメイン名が 50 件までです。上限に達した場合は結果が不完全であることを表示します。

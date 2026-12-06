@@ -265,11 +265,24 @@ const MESSAGES = {
             ANSWER: '存在する', NXDOMAIN: '存在しない (NXDOMAIN)', NODATA: 'A レコードなし', CNAME: 'CNAME', CNAME_LOOP: 'CNAME がループ'
         },
         targetOutcomeUnknown: '確認できず',
+        checkPhases: {
+            ZONE_LOOKUP: 'ゾーンと委任情報の確認',
+            ZONE_NAMESERVERS: 'ゾーンのネームサーバー確認',
+            CNAME_CHECKS: 'CNAME レコードの確認',
+            MAIL_RECORDS: 'MX / TXT レコードの確認',
+            CT_LOOKUP: 'CT ログの取得',
+            SUBDOMAIN_CHECKS: 'サブドメインの DNS 確認',
+            DELEGATIONS: 'サブゾーンの委任確認',
+            DOMAIN_PROBES: '参照先ドメインの DNS / RDAP 確認',
+            HTTP_CHECKS: 'HTTP/HTTPS の確認'
+        },
         notes: {
             incomplete: '一部の確認は完了していません。',
             registrationIncomplete: '登録状態を確認できていないドメイン名があります。「正常」は確認できた範囲で問題が見つからなかったことを示し、登録状態や安全性を保証しません。',
             queryLimit: 'DNS メッセージ送信数の上限に達しました。',
-            aborted: '制限時間内に完了しませんでした。',
+            aborted: phase => phase
+                ? ({ description: '制限時間内に完了しませんでした。中断した処理:', target: phase })
+                : '制限時間内に完了しませんでした。',
             skipped: domains => ({ description: '調べるドメイン名の数の上限を超えたため、次のドメイン名は調べていません:', target: domains.join(', ') }),
             childStatus: (apex, status) => ({ description: `権威サーバーから NS レコードを取得できませんでした (${status})。`, target: apex }),
             zoneLame: (apex, status) => ({ description: `親ゾーンから委任されていますが、委任先のネームサーバーが権威を持って応答しませんでした (${status})。DNS 事業者側でゾーンが削除されている場合、第三者が同じ名前のゾーンを作成して乗っ取れる可能性があります。不要な委任は親ゾーンから削除してください。一時的な通信障害の可能性もあります。`, target: apex }),
@@ -423,11 +436,24 @@ const MESSAGES = {
             ANSWER: 'Exists', NXDOMAIN: 'Does not exist (NXDOMAIN)', NODATA: 'No A record', CNAME: 'CNAME', CNAME_LOOP: 'CNAME loop'
         },
         targetOutcomeUnknown: 'Unknown',
+        checkPhases: {
+            ZONE_LOOKUP: 'Zone and delegation lookup',
+            ZONE_NAMESERVERS: 'Zone name server checks',
+            CNAME_CHECKS: 'CNAME record checks',
+            MAIL_RECORDS: 'MX / TXT record checks',
+            CT_LOOKUP: 'CT log lookup',
+            SUBDOMAIN_CHECKS: 'Subdomain DNS checks',
+            DELEGATIONS: 'Subzone delegation checks',
+            DOMAIN_PROBES: 'Referenced-domain DNS / RDAP checks',
+            HTTP_CHECKS: 'HTTP/HTTPS checks'
+        },
         notes: {
             incomplete: 'Some checks were not completed.',
             registrationIncomplete: 'Registration status could not be confirmed for some domains. OK means no problems were found in the completed checks; it does not guarantee registration status or safety.',
             queryLimit: 'The DNS message limit was reached.',
-            aborted: 'The check did not finish within the time limit.',
+            aborted: phase => phase
+                ? ({ description: 'The check did not finish within the time limit. Interrupted during:', target: phase })
+                : 'The check did not finish within the time limit.',
             skipped: domains => ({ description: 'The domain limit was exceeded, so these domains were not checked:', target: domains.join(', ') }),
             childStatus: (apex, status) => ({ description: `Could not get NS records from the authoritative name servers (${status}).`, target: apex }),
             zoneLame: (apex, status) => ({ description: `Delegated by its parent zone, but the delegated name servers did not respond authoritatively (${status}). If the zone was deleted at the DNS provider, a third party may be able to create a zone with the same name and take it over. Remove unneeded delegations from the parent zone. A temporary network failure is also possible.`, target: apex }),
@@ -611,7 +637,7 @@ function renderSummary(result) {
     if (result.incomplete) notes.push(t.notes.incomplete);
     if (result.registrationIncomplete) notes.push(t.notes.registrationIncomplete);
     if (result.queryLimitExceeded) notes.push(t.notes.queryLimit);
-    if (result.aborted) notes.push(t.notes.aborted);
+    if (result.aborted) notes.push(t.notes.aborted(result.abortedAt ? t.checkPhases[result.abortedAt] || result.abortedAt : null));
     if (result.skippedDomains?.length) notes.push(t.notes.skipped(result.skippedDomains));
     if (result.rdapEnabled === false) notes.push(t.notes.rdapDisabled);
     if (result.zone?.targetOutcome === 'ERROR') notes.push(t.notes.zoneLookupFailed(result.zone.targetError || 'ERROR'));

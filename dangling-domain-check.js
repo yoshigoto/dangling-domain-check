@@ -456,9 +456,14 @@ function createCheckContext(dependencies, signal, maxQueries = MAX_QUERIES_PER_C
         cache,
         signal,
         queryBudget,
+        checkProgress: dependencies.checkProgress || { phase: 'ZONE_LOOKUP' },
         delegations: new Map(),
         rootServers: dependencies.rootServers || ROOT_SERVER_IPS
     };
+}
+
+function setCheckPhase(ctx, phase) {
+    if (!ctx.signal?.aborted) ctx.checkProgress.phase = phase;
 }
 
 async function queryCandidates(candidates, name, qType, ctx) {
@@ -705,6 +710,7 @@ async function collectReferences(target, ctx) {
     const targetRegistrable = getRegistrableDomain(target);
     references.push({ type: 'TARGET', owner: target, value: target });
 
+    setCheckPhase(ctx, 'ZONE_LOOKUP');
     const nsWalk = await walkFromRoot(target, 'NS', ctx);
     const apexReferral = nsWalk.lastReferral;
     const zone = {
@@ -749,6 +755,7 @@ async function collectReferences(target, ctx) {
             error: ctx.signal?.aborted ? 'ABORTED' : ctx.queryBudget.exhausted ? 'QUERY_LIMIT_EXCEEDED' : 'NOT_REACHED'
         }));
     } else if (apexReached) {
+        setCheckPhase(ctx, 'ZONE_NAMESERVERS');
         const { servers, skipped } = await checkZoneNameservers(zone.apex, apexReferral.candidates, ctx);
         zone.nameserverChecks = servers;
         if (skipped > 0) zone.skippedNameservers = skipped;
@@ -763,6 +770,7 @@ async function collectReferences(target, ctx) {
     if (zone.apex !== target && zone.targetOutcome === 'ERROR') {
         cnameChecks.skipped.push({ name: `www.${target}`, reason: 'ZONE_UNKNOWN' });
     }
+    setCheckPhase(ctx, 'CNAME_CHECKS');
     for (const start of cnameStarts) {
         const status = await followCnameChain(start, ctx, references);
         if (!status.complete) cnameChecks.failed.push({ name: start, error: status.error });
@@ -772,6 +780,7 @@ async function collectReferences(target, ctx) {
     const zoneStart = zone.apex && apexReferral?.zone === zone.apex
         ? { zone: zone.apex, candidates: apexReferral.candidates }
         : null;
+    setCheckPhase(ctx, 'MAIL_RECORDS');
     const mail = await collectMailReferences(target, targetRegistrable, ctx, references, zoneStart);
     return { zone, references, targetRegistrable, zoneStart, mail, cnameChecks };
 }
@@ -1327,6 +1336,7 @@ async function enumerateSubdomains(target, zoneStart, ctx, references, dependenc
         if (dependencies.ctEnabled === false) {
             ct.status = 'DISABLED';
         } else {
+            setCheckPhase(ctx, 'CT_LOOKUP');
             const result = await (dependencies.lookupCt || lookupCt)(target, { signal: ctx.signal, fetchImpl: dependencies.fetch });
             ct.status = result.status === 'OK' ? 'OK' : 'ERROR';
             if (result.status === 'OK') {
@@ -1353,6 +1363,7 @@ async function enumerateSubdomains(target, zoneStart, ctx, references, dependenc
     ctNames.forEach(name => addCandidateSource(name, { type: 'CT_LOG', provider: ct.source || null }));
     const candidates = [...sourcesByName.keys()];
     const selected = candidates.slice(0, MAX_SUBDOMAINS);
+    setCheckPhase(ctx, 'SUBDOMAIN_CHECKS');
     // 並行して調べても結果の順序が変わらないよう、名前ごとの参照を集めてから、候補の順に統合する。
     const found = await runWithConcurrency(selected, PROBE_CONCURRENCY, async name => {
         const local = [];
@@ -1394,7 +1405,9 @@ async function checkDomain(target, dependencies = {}) {
     const now = dependencies.now ? dependencies.now() : Date.now();
 
     const { zone, references, targetRegistrable, zoneStart, mail, cnameChecks } = await collectReferences(target, ctx);
+    if (enumerate) setCheckPhase(ctx, 'SUBDOMAIN_CHECKS');
     const subdomains = enumerate ? await enumerateSubdomains(target, zoneStart, ctx, references, dependencies) : null;
+    setCheckPhase(ctx, 'DELEGATIONS');
     const { delegations, skipped: skippedDelegations } = await checkDelegations(ctx, zone.apex, targetRegistrable, references);
     references.forEach(reference => {
         reference.registrableDomain = getRegistrableDomain(reference.value);
@@ -1405,6 +1418,7 @@ async function checkDomain(target, dependencies = {}) {
     const checkedDomains = registrableDomains.slice(0, maxDomains);
     const skippedDomains = registrableDomains.slice(maxDomains);
 
+    setCheckPhase(ctx, 'DOMAIN_PROBES');
     const domains = await runWithConcurrency(checkedDomains, PROBE_CONCURRENCY, async domain => {
         const dns = await probeRegistrableDomain(domain, ctx);
         // 存在しない TLD はレジストリがないため、RDAP には問い合わせない。
@@ -1433,9 +1447,8 @@ async function checkDomain(target, dependencies = {}) {
         Object.assign(reference, evaluateCnameReference(reference, dnsStatusByDomain.get(reference.registrableDomain), targetRegistrable));
     });
 
-    const httpChecks = dependencies.httpCheck === true
-        ? await checkHttpOwners(target, references, dependencies, signal)
-        : null;
+    if (dependencies.httpCheck === true) setCheckPhase(ctx, 'HTTP_CHECKS');
+    const httpChecks = dependencies.httpCheck === true ? await checkHttpOwners(target, references, dependencies, signal) : null;
     const severityRank = item => SEVERITY_ORDER.indexOf(item.severity || 'ok');
     domains.sort((a, b) => severityRank(b) - severityRank(a));
     const overall = [...domains, ...references, zone, ...delegations].reduce((worst, item) =>
@@ -1471,6 +1484,9 @@ async function checkDomain(target, dependencies = {}) {
             || httpChecks?.results.some(result => result.fingerprint?.matched === null) === true,
         queryLimitExceeded: ctx.queryBudget.exhausted === true,
         aborted: signal?.aborted === true,
+        ...(signal?.aborted ? {
+            abortedAt: signal.reason?.type === 'CHECK_TIMEOUT' ? signal.reason.phase : ctx.checkProgress.phase
+        } : {}),
         checkedAt: new Date(now).toISOString()
     };
 }
@@ -1558,10 +1574,14 @@ async function handleCheck(req, res, dependencies) {
 
     const abortController = new AbortController();
     const abortOnClose = () => {
-        if (!res.writableEnded) abortController.abort();
+        if (!res.writableEnded) abortController.abort({ type: 'CLIENT_DISCONNECTED' });
     };
     res.once('close', abortOnClose);
-    const timer = setTimeout(() => abortController.abort(), dependencies.checkTimeoutMs ?? CHECK_TIMEOUT_MS);
+    const checkProgress = { phase: 'ZONE_LOOKUP' };
+    const timer = setTimeout(() => abortController.abort({
+        type: 'CHECK_TIMEOUT',
+        phase: checkProgress.phase
+    }), dependencies.checkTimeoutMs ?? CHECK_TIMEOUT_MS);
 
     try {
         const result = await checkDomain(domain, {
@@ -1569,6 +1589,7 @@ async function handleCheck(req, res, dependencies) {
             requestedSubdomains,
             useCt: req.body.ct === true,
             httpCheck: req.body.http === true,
+            checkProgress,
             signal: abortController.signal
         });
         if (!res.destroyed) res.json(result);

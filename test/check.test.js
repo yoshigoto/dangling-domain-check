@@ -569,6 +569,7 @@ test('ネームサーバー名の解決中に中断された場合は、ゾー�
     assert.deepEqual(result.zone.nameserverChecks, [{ side: 'PARENT', nsName: 'ns.other-host.net', status: 'UNKNOWN', error: 'ABORTED' }]);
     assert.equal(result.zone.severity, undefined);
     assert.equal(result.aborted, true);
+    assert.equal(result.abortedAt, 'ZONE_LOOKUP');
     assert.equal(result.incomplete, true);
     assert.ok(!result.domains.some(domain => domain.reasons.includes('LAME')));
 });
@@ -886,10 +887,36 @@ test('中断された場合は確認できなかったものとして扱い、�
     const result = await checkDomain('example.com', { ...dependencies, signal: controller.signal, now: () => NOW });
 
     assert.equal(result.aborted, true);
+    assert.equal(result.abortedAt, 'ZONE_LOOKUP');
     assert.equal(result.incomplete, true);
     assert.equal(result.domains.length, 1);
     assert.equal(result.domains[0].dns.status, 'UNKNOWN');
     assert.equal(result.severity, 'caution');
+});
+
+test('時間切れ時に中断した処理段階を記録する', async () => {
+    const world = healthyWorld();
+    const controller = new AbortController();
+    const checkProgress = { phase: 'ZONE_LOOKUP' };
+    const query = world.dependencies.queryDirectlyUDP;
+    world.dependencies.queryDirectlyUDP = async (name, serverIp, cache, qType, options) => {
+        if (name === 'timeout.example.com' && qType === 'A') {
+            controller.abort({ type: 'CHECK_TIMEOUT', phase: checkProgress.phase });
+            return { error: 'TIMEOUT', name, serverIp, qType };
+        }
+        return query(name, serverIp, cache, qType, options);
+    };
+
+    const result = await checkDomain('example.com', {
+        ...world.dependencies,
+        requestedSubdomains: ['timeout.example.com'],
+        checkProgress,
+        signal: controller.signal,
+        now: () => NOW
+    });
+
+    assert.equal(checkProgress.phase, 'SUBDOMAIN_CHECKS');
+    assert.equal(result.abortedAt, 'SUBDOMAIN_CHECKS');
 });
 
 const subdomainRecords = [

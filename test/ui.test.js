@@ -256,6 +256,36 @@ test('親の NS ごとの状態と未確認を両言語の概要に表示する'
     }
 });
 
+test('時間切れのメモは両言語で中断した処理段階を表示する', () => {
+    const messagesSource = html.match(/const MESSAGES = ([\s\S]*?);\nconst t =/)?.[1];
+    const summarySource = html.match(/^function renderSummary\(result\) \{[\s\S]*?^\}/m)?.[0];
+    assert.ok(messagesSource && summarySource);
+    const messages = new Function(`return (${messagesSource});`)();
+    for (const language of ['ja', 'en']) {
+        const t = messages[language];
+        const renderSummary = new Function('result', 't', 'el', 'badge', `
+            ${summarySource}
+            return renderSummary(result);
+        `);
+        const element = (tag, attributes, ...children) => {
+            const node = el(tag, attributes, ...children);
+            node.append = child => node.children.push(child);
+            return node;
+        };
+        const summary = renderSummary({
+            severity: 'caution',
+            target: 'example.com',
+            aborted: true,
+            abortedAt: 'SUBDOMAIN_CHECKS',
+            zone: {}
+        }, t, element, severity => severity);
+        const text = textContent(summary);
+        const aborted = t.notes.aborted(t.checkPhases.SUBDOMAIN_CHECKS);
+        assert.ok(text.includes(aborted.description));
+        assert.ok(text.includes(aborted.target));
+    }
+});
+
 test('既定の CNAME 確認失敗は両言語の概要に名前と理由を表示する', () => {
     const messagesSource = html.match(/const MESSAGES = ([\s\S]*?);\nconst t =/)?.[1];
     const summarySource = html.match(/^function renderSummary\(result\) \{[\s\S]*?^\}/m)?.[0];
