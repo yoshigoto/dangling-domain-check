@@ -68,11 +68,11 @@ NXDOMAIN は、登録されていても停止 (hold) などで DNS から除か�
 
 | 判定 | 条件 |
 | --- | --- |
-| 危険 | 参照先が、削除したリソースの名前を第三者が作り直せると知られているサービスの名前 (Microsoft Azure の `azurewebsites.net`・`cloudapp.net`・`blob.core.windows.net` など、AWS Elastic Beanstalk の `elasticbeanstalk.com`、Discourse の `trydiscourse.com`) |
+| 警告 | 参照先が、既知のサービスの名前 (Microsoft Azure の `azurewebsites.net`・`cloudapp.net`・`blob.core.windows.net` など、AWS Elastic Beanstalk の `elasticbeanstalk.com`、Discourse の `trydiscourse.com`)。理由は `TAKEOVER_SERVICE` |
 | 警告 | 参照先が、入力したドメイン名とは別の登録単位のドメイン名に属する |
 | 注意 | 参照先が、入力したドメイン名と同じ登録単位のドメイン名に属する |
 
-対象のサービスは [can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) の情報のうち、NXDOMAIN で判別できるものを参考にしています。
+対象のサービスは [can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) の情報を参考にしています。名前の一致と NXDOMAIN だけでは、誤記や未作成、リソースの削除、サービス側の名前の再利用防止を区別できません。要確認の参照として、管理者のサービス台帳と照合し、参照先やリソースの状態、名前の再利用可否を確認してください。
 
 DNS だけでは、存在しない名前にもワイルドカードで応答するサービス (Amazon S3、Bitbucket、GitHub Pages、Heroku など) のリソースの放置は検出できません。このうち、リソースが存在しないときに特有の本文を返すサービスは、次の HTTP 検査で判定できます。また、既定で調べる CNAME レコードは入力したドメイン名と `www.` 付きのドメイン名だけです。他のサブドメインは、次の「サブドメインを調べる」を使うか、そのドメイン名を入力して調べてください。
 
@@ -80,7 +80,7 @@ DNS だけでは、存在しない名前にもワイルドカードで応答す�
 
 AWS S3 (`s3.amazonaws.com` と `s3-website-*` などのリージョン別の名前)、Agile CRM、Airee.ru、Anima、Bitbucket、Gemfury、Ghost、HatenaBlog、Help Juice、Help Scout、JetBrains YouTrack、Ngrok、Readme.io、Strikingly、Surge.sh、SurveySparrow、Uberflip、Uptimerobot、WordPress.com、Worksites
 
-対象のサービスと本文は、can-i-take-over-xyz の [fingerprints.json](https://github.com/EdOverflow/can-i-take-over-xyz/blob/5bd4e12837911c8475486f1da922c9b9c706e632/fingerprints.json) で "Vulnerable" とされ、CNAME の参照先と本文の両方で判別できるものです。応答コードだけで判別するサービスや、参照先の名前が決まっていないサービス (Pantheon、Read the Docs など) は対象外です。サービス側の仕様変更で本文が変わると検出できなくなるため、一致しないことは安全を意味しません。
+対象のサービスと本文は、can-i-take-over-xyz の [fingerprints.json](https://github.com/EdOverflow/can-i-take-over-xyz/blob/5bd4e12837911c8475486f1da922c9b9c706e632/fingerprints.json) で "Vulnerable" とされ、CNAME の参照先と本文の両方で判別できるものです。応答コードだけでは重大度を変更しません。応答コードだけで判別するサービスや、参照先の名前が決まっていないサービス (Pantheon、Read the Docs など) は対象外です。サービス側の仕様変更で本文が変わると検出できなくなるため、一致しないことは安全を意味しません。
 
 許可ドメイン内の名前だけが対象で、DNS 解決結果に非公開アドレスが含まれる場合は接続をブロックします。リダイレクトは追わず、HTTPS では証明書を検証します。
 
@@ -173,7 +173,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
   -d '{"domain":"example.com","ct":true,"subdomains":["shop.example.com"],"http":true}' http://127.0.0.1:3004/api/check
 ```
 
-応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`。ネームサーバーごとの確認結果 `nameserverChecks` を含みます)、入力した名前と既定の `www` の CNAME 連鎖の確認結果 (`cnameChecks`。失敗した名前と理由 `failed` を含みます)、サブゾーンの委任の確認結果 (`delegations`)、MX / TXT レコードの取得に失敗した名前と SPF の上限に達したかどうか (`mail`)、集めた参照 (`references`。参照先が存在しない・削除された CNAME には `severity`、`reason`、`service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数、DNS 問い合わせに失敗した名前 (`failed`)、CT ログの取得状況 (`subdomains`) も含まれます。`http: true` の場合は、CNAME 参照元の HTTP/HTTPS 状態 (`httpChecks`。本文で判別した場合は `fingerprint` に `service`、`matched`、`scheme` が付きます) も含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`SUBDOMAIN_CHECK_DISABLED`、`HTTP_CHECK_DISABLED`、`HTTP_CHECK_NOT_ALLOWED`、`RATE_LIMITED`、`BUSY` など) で返します。
+応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`。ネームサーバーごとの確認結果 `nameserverChecks` を含みます)、入力した名前と既定の `www` の CNAME 連鎖の確認結果 (`cnameChecks`。失敗した名前と理由 `failed` を含みます)、サブゾーンの委任の確認結果 (`delegations`)、MX / TXT レコードの取得に失敗した名前と SPF の上限に達したかどうか (`mail`)、集めた参照 (`references`。要確認の CNAME には `severity`、`reason`、該当する場合は `service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数、DNS 問い合わせに失敗した名前 (`failed`)、CT ログの取得状況 (`subdomains`) も含まれます。`http: true` の場合は、CNAME 参照元の HTTP/HTTPS 状態 (`httpChecks`。本文で判別した場合は `fingerprint` に `service`、`matched`、`scheme` が付きます) も含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`SUBDOMAIN_CHECK_DISABLED`、`HTTP_CHECK_DISABLED`、`HTTP_CHECK_NOT_ALLOWED`、`RATE_LIMITED`、`BUSY` など) で返します。
 
 ## 制限
 

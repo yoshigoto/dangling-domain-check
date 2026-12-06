@@ -95,9 +95,9 @@ const RATE_LIMIT_MAX_REQUESTS_PER_CLIENT = 6;
 
 const SEVERITY_ORDER = ['ok', 'caution', 'warning', 'danger'];
 
-// 削除したリソースの名前が NXDOMAIN になり、第三者が同じ名前で作り直せるサービス。
+// 参照先が NXDOMAIN の場合に、サービスの管理状況を確認するための名前。
 // can-i-take-over-xyz (https://github.com/EdOverflow/can-i-take-over-xyz, CC BY 4.0) で
-// NXDOMAIN による判定が可能とされているものに基づく。
+// NXDOMAIN による判定が可能とされているものに基づくが、削除や名前の再取得可否は確認できない。
 const TAKEOVER_NXDOMAIN_SERVICES = [
     {
         service: 'Microsoft Azure',
@@ -1236,7 +1236,7 @@ function findTakeoverService(hostname) {
 function evaluateCnameReference(reference, registrableDnsStatus, targetRegistrable) {
     if (reference.targetOutcome !== 'NXDOMAIN' || registrableDnsStatus === 'NXDOMAIN' || registrableDnsStatus === 'TLD_NOT_FOUND') return {};
     const service = findTakeoverService(reference.value);
-    if (service) return { severity: 'danger', reason: 'TAKEOVER_SERVICE', service };
+    if (service) return { severity: 'warning', reason: 'TAKEOVER_SERVICE', service };
     if (reference.registrableDomain && reference.registrableDomain === targetRegistrable) {
         return { severity: 'caution', reason: 'DANGLING_CNAME_INTERNAL' };
     }

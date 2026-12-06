@@ -186,15 +186,15 @@ const MESSAGES = {
         adviceLabel: '対処方法:',
         zoneApex: 'ゾーン名',
         zoneApexUnknown: '(特定できず)',
-        danglingTitle: '参照先が存在しない・削除された CNAME レコード (サブドメインテイクオーバー)',
+        danglingTitle: '要確認の CNAME 参照 (サブドメインテイクオーバー)',
         cnameReasons: {
-            TAKEOVER_SERVICE: '参照先のサービスのリソースが削除され、名前が存在しません (NXDOMAIN)。このサービスでは、第三者が同じ名前のリソースを作成して、このサブドメインを乗っ取れることが知られています。',
+            TAKEOVER_SERVICE: '要確認の参照です。参照先は既知のサービスの名前に一致し、DNS は NXDOMAIN を返しました。名前の誤記や未作成なども考えられ、リソースの削除や第三者による名前の取得可否は確認できません。',
             TAKEOVER_FINGERPRINT: '参照先のサービスが、リソースが存在しないことを示す応答を返しました。第三者が同じ名前のリソースを作成して、このサブドメインを乗っ取れるおそれがあります。',
             DANGLING_CNAME: '参照先の名前が存在しません (NXDOMAIN)。参照先のサービスによっては、第三者が同じ名前を取得して、このサブドメインを乗っ取れます。',
             DANGLING_CNAME_INTERNAL: '参照先の名前が存在しません (NXDOMAIN)。同じドメイン内の名前のため第三者に乗っ取られるおそれは低いですが、名前解決は失敗します。'
         },
         cnameAdvice: {
-            TAKEOVER_SERVICE: 'すぐに CNAME レコードを削除してください。サービスを使い続ける場合は、同じ名前のリソースを作成し直してください。',
+            TAKEOVER_SERVICE: '管理者のサービス台帳と照合し、参照先の名前、リソースの状態、サービス側の名前の再利用可否を確認してください。不要な参照は確認のうえ削除してください。',
             TAKEOVER_FINGERPRINT: 'すぐに CNAME レコードを削除してください。サービスを使い続ける場合は、同じ名前のリソースを作成し直してください。',
             DANGLING_CNAME: '使っていない場合は、CNAME レコードを削除してください。',
             DANGLING_CNAME_INTERNAL: '不要な場合は、CNAME レコードを削除してください。'
@@ -324,15 +324,15 @@ const MESSAGES = {
         adviceLabel: 'Recommended action:',
         zoneApex: 'Zone',
         zoneApexUnknown: '(not identified)',
-        danglingTitle: 'CNAME records with missing or deleted targets (subdomain takeover)',
+        danglingTitle: 'CNAME references requiring review (subdomain takeover)',
         cnameReasons: {
-            TAKEOVER_SERVICE: 'The resource at the referenced service has been deleted, and the name does not exist (NXDOMAIN). This service is known to let a third party create a resource with the same name and take over this subdomain.',
+            TAKEOVER_SERVICE: 'This reference requires review. The target matches a known service name and DNS returned NXDOMAIN. A typo or a resource that was never created is also possible; deletion and whether a third party can claim the name cannot be determined.',
             TAKEOVER_FINGERPRINT: 'The referenced service returned a response indicating that the resource does not exist. A third party may be able to create a resource with the same name and take over this subdomain.',
             DANGLING_CNAME: 'The target name does not exist (NXDOMAIN). Depending on the service, a third party may be able to claim the same name and take over this subdomain.',
             DANGLING_CNAME_INTERNAL: 'The target name does not exist (NXDOMAIN). It is in the same domain, so a takeover by a third party is unlikely, but name resolution fails.'
         },
         cnameAdvice: {
-            TAKEOVER_SERVICE: 'Delete the CNAME record immediately. If you still use the service, recreate the resource with the same name.',
+            TAKEOVER_SERVICE: 'Check the target name, resource status, and whether the service permits name reuse against the service inventory maintained by the administrator. Remove the reference if it is confirmed to be unnecessary.',
             TAKEOVER_FINGERPRINT: 'Delete the CNAME record immediately. If you still use the service, recreate the resource with the same name.',
             DANGLING_CNAME: 'If you no longer use it, delete the CNAME record.',
             DANGLING_CNAME_INTERNAL: 'If you no longer need it, delete the CNAME record.'

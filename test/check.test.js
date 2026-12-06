@@ -138,7 +138,7 @@ test('findTakeoverService はサフィックスより下の名前だけに一致
     assert.equal(findTakeoverService('notazurewebsites.net'), null);
 });
 
-test('既知のサービスで参照先が NXDOMAIN の CNAME はテイクオーバーの危険とする', async () => {
+test('既知サービスの NXDOMAIN は要確認の警告とし、HTTP の状態コードでは重大度を変えない', async () => {
     const { dependencies } = healthyWorld({
         wwwTarget: 'gone-app.azurewebsites.net',
         netDelegations: { 'azurewebsites.net': [{ ns: 'ns.azurewebsites.net', ip: '203.0.113.90' }] },
@@ -150,15 +150,23 @@ test('既知のサービスで参照先が NXDOMAIN の CNAME はテイクオー
             ]
         }]
     });
-    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
-    const cname = result.references.find(reference => reference.type === 'CNAME');
+    for (const httpCheck of [false, true]) {
+        const result = await checkDomain('example.com', {
+            ...dependencies, now: () => NOW, httpCheck,
+            httpCheckEnabled: true, httpCheckAllowedDomains: ['example.com'],
+            probeHttpHostname: async name => ({
+                name, http: { status: 'RESPONSE', statusCode: 404 }, https: { status: 'RESPONSE', statusCode: 404 }
+            })
+        });
+        const cname = result.references.find(reference => reference.type === 'CNAME');
 
-    assert.equal(byDomain(result)['azurewebsites.net'].severity, 'ok');
-    assert.equal(cname.targetOutcome, 'NXDOMAIN');
-    assert.equal(cname.severity, 'danger');
-    assert.equal(cname.reason, 'TAKEOVER_SERVICE');
-    assert.equal(cname.service, 'Microsoft Azure');
-    assert.equal(result.severity, 'danger');
+        assert.equal(byDomain(result)['azurewebsites.net'].severity, 'ok');
+        assert.equal(cname.targetOutcome, 'NXDOMAIN');
+        assert.equal(cname.severity, 'warning');
+        assert.equal(cname.reason, 'TAKEOVER_SERVICE');
+        assert.equal(cname.service, 'Microsoft Azure');
+        assert.equal(result.severity, 'warning');
+    }
 });
 
 test('他者のドメインで参照先が NXDOMAIN の CNAME は warning とする', async () => {

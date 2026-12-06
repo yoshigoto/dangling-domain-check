@@ -86,6 +86,31 @@ test('HTTP 検査結果は両言語で notes 配下の翻訳を使って描画�
     }
 });
 
+test('既知サービスの NXDOMAIN は両言語で要確認の参照として表示する', () => {
+    const messagesSource = html.match(/const MESSAGES = ([\s\S]*?);\nconst t =/)?.[1];
+    const source = ['renderDetails', 'renderDanglingCnames']
+        .map(name => html.match(new RegExp(`^function ${name}\\([\\s\\S]*?^\\}`, 'm'))?.[0]);
+    assert.ok(messagesSource && source.every(Boolean));
+    const messages = new Function(`return (${messagesSource});`)();
+    const render = new Function('result', 't', 'el', 'badge', `
+        ${source.join('\n')}
+        return renderDanglingCnames(result);
+    `);
+    for (const language of ['ja', 'en']) {
+        const text = textContent(render({
+            references: [{
+                type: 'CNAME', owner: 'www.example.com', value: 'app.azurewebsites.net',
+                severity: 'warning', reason: 'TAKEOVER_SERVICE', service: 'Microsoft Azure'
+            }]
+        }, messages[language], el, severity => severity));
+        assert.ok(text.includes('Microsoft Azure'));
+        assert.ok(text.includes('NXDOMAIN'));
+        assert.match(text, language === 'ja' ? /要確認の参照/ : /requires review/);
+        assert.match(text, language === 'ja' ? /サービス台帳/ : /service inventory/);
+        assert.doesNotMatch(text, language === 'ja' ? /すぐに CNAME レコードを削除/ : /Delete the CNAME record immediately/);
+    }
+});
+
 const delegationSource = ['nameserverStatusText', 'renderDelegations']
     .map(name => html.match(new RegExp(`^function ${name}\\([\\s\\S]*?^\\}`, 'm'))?.[0]);
 assert.ok(delegationSource.every(Boolean));
