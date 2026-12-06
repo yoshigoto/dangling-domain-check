@@ -54,6 +54,11 @@ const MAX_REFERRAL_DEPTH = 16;
 // 1 段の委任で問い合わせるサーバーアドレス数と、glue のない NS 名を解決する数の上限。
 const MAX_SERVER_ATTEMPTS_PER_STEP = 6;
 const MAX_GLUELESS_NS_PER_STEP = 4;
+// ゾーンのネームサーバーを 1 台ずつ確認するときの、ネームサーバー名の数と 1 台あたりのアドレス数の上限。
+const MAX_NAMESERVERS_PER_ZONE = 8;
+const MAX_ADDRESSES_PER_NAMESERVER = 2;
+// 名前解決の途中で見つかった、登録単位のドメイン名より下のゾーンの委任を調べる数の上限。
+const MAX_DELEGATIONS = 20;
 const PROBE_CONCURRENCY = 4;
 const EXPIRY_WARNING_DAYS = 30;
 const AUTHORITATIVE_ANSWER = 0x400;
@@ -370,6 +375,7 @@ function createCheckContext(dependencies, signal, maxQueries = MAX_QUERIES_PER_C
         cache,
         signal,
         queryBudget,
+        delegations: new Map(),
         rootServers: dependencies.rootServers || ROOT_SERVER_IPS
     };
 }
@@ -477,7 +483,13 @@ async function walkFromRoot(queryName, qType, ctx, start = null) {
         }
         const nsRecords = nsAuthorities.filter(record => normalizeDnsName(record.name) === delegatedZone);
         const referral = buildReferralCandidates(nsRecords, response.additionals || [], delegatedZone, zone);
-        referrals.push({ zone: delegatedZone, parentZone: zone, nsNames: referral.nsNames, candidates: referral.candidates });
+        const delegation = { zone: delegatedZone, parentZone: zone, nsNames: referral.nsNames, candidates: referral.candidates };
+        referrals.push(delegation);
+        // 登録単位のドメイン名より下のゾーンへの委任 (サブゾーン) は、委任先のゾーンが削除されると乗っ取りの対象になるため記録する。
+        const registrable = getRegistrableDomain(delegatedZone);
+        if (registrable && delegatedZone !== registrable && !ctx.delegations?.has(delegatedZone)) {
+            ctx.delegations?.set(delegatedZone, delegation);
+        }
         candidates = referral.candidates;
         zone = delegatedZone;
     }
@@ -486,11 +498,111 @@ async function walkFromRoot(queryName, qType, ctx, start = null) {
 
 // 親ゾーンから委任されたゾーンの権威サーバーが応答しない場合 (lame delegation)、
 // DNS 事業者側でゾーンが削除されていれば、同じ名前のゾーンを第三者が作成して乗っ取れる可能性がある。
+// 一部のネームサーバーだけが応答しない場合も、その事業者でゾーンを作成されると問い合わせの一部を乗っ取られる。
 // 中断や上限による未確認は、不完全な結果として別に示すため、ここでは判定しない。
+const INTERRUPTED_STATUSES = ['ABORTED', 'QUERY_LIMIT_EXCEEDED', 'MAX_DEPTH'];
+const FAILED_NAMESERVER_STATUSES = ['LAME', 'UNREACHABLE', 'NO_ADDRESS'];
+
+function evaluateDelegation({ childStatus = null, nameserverChecks = [] }) {
+    if (childStatus && INTERRUPTED_STATUSES.includes(childStatus)) return {};
+    if (childStatus && !['ANSWER', 'NODATA', 'CNAME'].includes(childStatus)) return { severity: 'warning', reason: 'ZONE_LAME' };
+    if (!childStatus && nameserverChecks.length > 0
+        && nameserverChecks.every(server => FAILED_NAMESERVER_STATUSES.includes(server.status))) {
+        return { severity: 'warning', reason: 'ZONE_LAME' };
+    }
+    if (nameserverChecks.some(server => server.status === 'LAME')) return { severity: 'warning', reason: 'ZONE_PARTIALLY_LAME' };
+    if (nameserverChecks.some(server => server.status === 'UNREACHABLE' || server.status === 'NO_ADDRESS')) {
+        return { severity: 'caution', reason: 'ZONE_NS_UNREACHABLE' };
+    }
+    return {};
+}
+
 function evaluateZone(zone) {
-    const status = zone.childStatus;
-    if (!zone.apex || !status || ['ANSWER', 'NODATA', 'CNAME', 'ABORTED', 'QUERY_LIMIT_EXCEEDED', 'MAX_DEPTH'].includes(status)) return {};
-    return { severity: 'warning', reason: 'ZONE_LAME' };
+    if (!zone.apex || !zone.childStatus) return {};
+    return evaluateDelegation(zone);
+}
+
+// ネームサーバーが、そのゾーンについて権威を持って応答するか。REFUSED などの応答は lame、通信できない場合は到達不能とする。
+function classifyZoneResponse(response) {
+    if (response?.error) {
+        return { status: INTERRUPTED_STATUSES.includes(response.error) ? 'UNKNOWN' : 'UNREACHABLE', error: response.error };
+    }
+    if (response?.rcode && response.rcode !== 'NOERROR') return { status: 'LAME', error: response.rcode };
+    if ((response?.flags & AUTHORITATIVE_ANSWER) === 0) return { status: 'LAME', error: 'NOT_AUTHORITATIVE' };
+    return { status: 'OK' };
+}
+
+async function checkZoneNameserver(zoneName, nsName, glueAddresses, ctx) {
+    const interrupted = () => ctx.signal?.aborted || ctx.queryBudget.exhausted;
+    const unknown = () => ({ nsName, status: 'UNKNOWN', error: ctx.signal?.aborted ? 'ABORTED' : 'QUERY_LIMIT_EXCEEDED' });
+    if (interrupted()) return unknown();
+    let addresses = glueAddresses;
+    if (addresses.length === 0) {
+        addresses = await ctx.resolveNs(nsName);
+        if (addresses.length === 0) return interrupted() ? unknown() : { nsName, status: 'NO_ADDRESS' };
+    }
+    // IPv6 で通信できない環境でも確認できるよう、IPv4 のアドレスを先に試す。
+    const ordered = [...new Set(addresses)].sort((a, b) => Number(a.includes(':')) - Number(b.includes(':')));
+    let result = null;
+    for (const ip of ordered.slice(0, MAX_ADDRESSES_PER_NAMESERVER)) {
+        if (interrupted()) return unknown();
+        const response = await ctx.query(zoneName, ip, ctx.cache, 'NS', {});
+        const classified = classifyZoneResponse(response);
+        if (classified.status === 'OK') {
+            const nameservers = (response.answers || [])
+                .filter(record => record.type === 'NS' && normalizeDnsName(record.name) === zoneName)
+                .map(record => normalizeDnsName(record.data));
+            return { nsName, ip, status: 'OK', nameservers };
+        }
+        if (classified.status === 'UNKNOWN') return { nsName, ip, ...classified };
+        // 到達できないアドレスより、lame の応答を返したアドレスの結果を優先して示す。
+        if (!result || classified.status === 'LAME') result = { nsName, ip, ...classified };
+    }
+    return result;
+}
+
+// 委任先のネームサーバーを 1 台ずつ確認する。親ゾーン側の NS に加え、応答した子ゾーン側の NS だけにある名前も確認する。
+async function checkZoneNameservers(zoneName, candidates, ctx) {
+    const glue = new Map();
+    for (const candidate of candidates) {
+        if (!candidate.nsName) continue;
+        if (!glue.has(candidate.nsName)) glue.set(candidate.nsName, []);
+        if (candidate.ip) glue.get(candidate.nsName).push(candidate.ip);
+    }
+    const check = (names, side) => runWithConcurrency(names, PROBE_CONCURRENCY, async nsName => ({
+        side,
+        ...await checkZoneNameserver(zoneName, nsName, glue.get(nsName) || [], ctx)
+    }));
+    const parentNames = [...glue.keys()];
+    const servers = await check(parentNames.slice(0, MAX_NAMESERVERS_PER_ZONE), 'PARENT');
+    const childOnly = [...new Set(servers.flatMap(server => server.nameservers || []))].filter(nsName => !glue.has(nsName));
+    const room = Math.max(0, MAX_NAMESERVERS_PER_ZONE - servers.length);
+    servers.push(...await check(childOnly.slice(0, room), 'CHILD'));
+    return {
+        servers: servers.map(({ nameservers, ...server }) => server),
+        skipped: Math.max(0, parentNames.length - MAX_NAMESERVERS_PER_ZONE) + Math.max(0, childOnly.length - room)
+    };
+}
+
+// 名前解決の途中で見つかったサブゾーンの委任を調べる。入力したドメイン名の登録単位の下のゾーンを優先する。
+async function checkDelegations(ctx, apex, targetRegistrable, references) {
+    const owned = delegation => Boolean(targetRegistrable) && isSubdomainOrEqual(delegation.zone, targetRegistrable);
+    const ordered = [...ctx.delegations.values()]
+        .filter(delegation => delegation.zone !== apex)
+        .sort((a, b) => Number(owned(b)) - Number(owned(a)) || (a.zone < b.zone ? -1 : 1));
+    const selected = ordered.slice(0, MAX_DELEGATIONS);
+    selected.forEach(delegation => delegation.nsNames.forEach(nsName => references.push({
+        type: 'NS_SUBZONE', owner: delegation.zone, value: nsName
+    })));
+    const delegations = await runWithConcurrency(selected, PROBE_CONCURRENCY, async delegation => {
+        const item = { zone: delegation.zone, parentZone: delegation.parentZone, nameservers: delegation.nsNames, nameserverChecks: [] };
+        if (ctx.signal?.aborted || ctx.queryBudget.exhausted) return item;
+        const { servers, skipped } = await checkZoneNameservers(delegation.zone, delegation.candidates, ctx);
+        item.nameserverChecks = servers;
+        if (skipped > 0) item.skippedNameservers = skipped;
+        return Object.assign(item, evaluateDelegation(item));
+    });
+    return { delegations, skipped: ordered.length - selected.length };
 }
 
 async function collectReferences(target, ctx) {
@@ -506,6 +618,7 @@ async function collectReferences(target, ctx) {
         parentNs: [],
         childNs: [],
         childStatus: null,
+        nameserverChecks: [],
         targetOutcome: nsWalk.outcome,
         targetError: nsWalk.error || null
     };
@@ -535,6 +648,11 @@ async function collectReferences(target, ctx) {
         }
     }
 
+    if (apexReached && !ctx.signal?.aborted && !ctx.queryBudget.exhausted) {
+        const { servers, skipped } = await checkZoneNameservers(zone.apex, apexReferral.candidates, ctx);
+        zone.nameserverChecks = servers;
+        if (skipped > 0) zone.skippedNameservers = skipped;
+    }
     if (apexReached && !ctx.signal?.aborted && !ctx.queryBudget.exhausted) {
         Object.assign(zone, evaluateZone(zone));
     }
@@ -986,6 +1104,7 @@ async function checkDomain(target, dependencies = {}) {
 
     const { zone, references, targetRegistrable, zoneStart } = await collectReferences(target, ctx);
     const subdomains = enumerate ? await enumerateSubdomains(target, zoneStart, ctx, references, dependencies) : null;
+    const { delegations, skipped: skippedDelegations } = await checkDelegations(ctx, zone.apex, targetRegistrable, references);
     references.forEach(reference => {
         reference.registrableDomain = getRegistrableDomain(reference.value);
     });
@@ -1022,7 +1141,7 @@ async function checkDomain(target, dependencies = {}) {
         : null;
     const severityRank = item => SEVERITY_ORDER.indexOf(item.severity || 'ok');
     domains.sort((a, b) => severityRank(b) - severityRank(a));
-    const overall = [...domains, ...references, zone].reduce((worst, item) =>
+    const overall = [...domains, ...references, zone, ...delegations].reduce((worst, item) =>
         severityRank(item) > SEVERITY_ORDER.indexOf(worst) ? item.severity : worst, 'ok');
 
     return {
@@ -1030,6 +1149,8 @@ async function checkDomain(target, dependencies = {}) {
         target,
         targetRegistrable,
         zone,
+        delegations,
+        skippedDelegations,
         references,
         domains,
         skippedDomains,
@@ -1038,6 +1159,7 @@ async function checkDomain(target, dependencies = {}) {
         severity: overall,
         rdapEnabled,
         incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0
+            || skippedDelegations > 0 || zone.skippedNameservers > 0 || delegations.some(item => item.skippedNameservers > 0)
             || subdomains?.skipped > 0 || subdomains?.failed.length > 0
             || subdomains?.ct.status === 'ERROR' || subdomains?.ct.partial === true
             || httpChecks?.skipped > 0 || httpChecks?.failed.length > 0,

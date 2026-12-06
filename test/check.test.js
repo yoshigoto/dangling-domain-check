@@ -385,6 +385,128 @@ test('ゾーンの確認が中断された場合は、lame とは判定しない
     assert.deepEqual(evaluateZone({ apex: null, childStatus: null }), {});
 });
 
+function multiNsWorld(secondNs) {
+    return buildWorld({
+        comDelegations: { 'example.com': [{ ns: 'ns.example.com', ip: '198.51.100.10' }, { ns: 'ns2.example.com', ip: '203.0.113.77' }] },
+        extraZones: [
+            {
+                name: 'example.com', ip: '198.51.100.10',
+                records: [
+                    { type: 'NS', name: 'example.com', data: 'ns.example.com' },
+                    { type: 'NS', name: 'example.com', data: 'ns2.example.com' },
+                    { type: 'A', name: 'ns.example.com', data: '198.51.100.10' },
+                    { type: 'A', name: 'example.com', data: '192.0.2.1' }
+                ]
+            },
+            ...(secondNs ? [{ name: 'example.com', ip: '203.0.113.77', ...secondNs }] : [])
+        ]
+    });
+}
+
+test('ゾーンのネームサーバーの一部だけが権威を持って応答しない場合は、部分的な lame として warning とする', async () => {
+    const { dependencies } = multiNsWorld({ rcode: 'REFUSED' });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+
+    assert.equal(result.zone.childStatus, 'ANSWER');
+    assert.equal(result.zone.severity, 'warning');
+    assert.equal(result.zone.reason, 'ZONE_PARTIALLY_LAME');
+    assert.deepEqual(result.zone.nameserverChecks.map(({ nsName, status, error }) => ({ nsName, status, error })), [
+        { nsName: 'ns.example.com', status: 'OK', error: undefined },
+        { nsName: 'ns2.example.com', status: 'LAME', error: 'REFUSED' }
+    ]);
+    assert.equal(result.severity, 'warning');
+});
+
+test('ネームサーバーの一部に到達できないだけの場合は caution とする', async () => {
+    const { dependencies } = multiNsWorld(null);
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+
+    assert.equal(result.zone.reason, 'ZONE_NS_UNREACHABLE');
+    assert.equal(result.zone.severity, 'caution');
+    assert.equal(result.zone.nameserverChecks.find(server => server.nsName === 'ns2.example.com').status, 'UNREACHABLE');
+});
+
+function delegatedSubzoneWorld({ delegation, zones, wwwCname = true }) {
+    return buildWorld({
+        comDelegations: { 'example.com': [{ ns: 'ns.example.com', ip: '198.51.100.10' }] },
+        netDelegations: dnsHostDelegation,
+        extraZones: [
+            {
+                name: 'example.com', ip: '198.51.100.10',
+                delegations: { 'dev.example.com': delegation },
+                records: [
+                    { type: 'NS', name: 'example.com', data: 'ns.example.com' },
+                    { type: 'A', name: 'ns.example.com', data: '198.51.100.10' },
+                    { type: 'A', name: 'example.com', data: '192.0.2.1' },
+                    ...(wwwCname ? [{ type: 'CNAME', name: 'www.example.com', data: 'app.dev.example.com' }] : [])
+                ]
+            },
+            dnsHostZone,
+            ...zones
+        ],
+        nameserverAddresses: { 'ns.dns-host.net': ['203.0.113.60'] }
+    });
+}
+
+const lameDevZone = {
+    delegation: [{ ns: 'ns.dev.example.com', ip: '203.0.113.9' }],
+    zones: [{ name: 'dev.example.com', ip: '203.0.113.9', rcode: 'REFUSED' }]
+};
+
+test('名前解決の途中で見つかったサブゾーンの委任先が応答しない場合は、サブゾーンの lame として warning とする', async () => {
+    const { dependencies } = delegatedSubzoneWorld(lameDevZone);
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+
+    assert.equal(result.zone.apex, 'example.com');
+    assert.equal(result.zone.severity, undefined);
+    assert.equal(result.delegations.length, 1);
+    assert.equal(result.delegations[0].zone, 'dev.example.com');
+    assert.equal(result.delegations[0].parentZone, 'example.com');
+    assert.equal(result.delegations[0].severity, 'warning');
+    assert.equal(result.delegations[0].reason, 'ZONE_LAME');
+    assert.ok(result.references.some(reference =>
+        reference.type === 'NS_SUBZONE' && reference.owner === 'dev.example.com' && reference.value === 'ns.dev.example.com'));
+    assert.equal(result.severity, 'warning');
+});
+
+test('指定したサブドメインが lame なサブゾーンの場合も warning とする', async () => {
+    const { dependencies } = delegatedSubzoneWorld({ ...lameDevZone, wwwCname: false });
+    const withoutSubdomains = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    assert.deepEqual(withoutSubdomains.delegations, []);
+    assert.equal(withoutSubdomains.severity, 'ok');
+
+    const result = await checkDomain('example.com', {
+        ...dependencies,
+        requestedSubdomains: ['dev.example.com'],
+        now: () => NOW
+    });
+    assert.deepEqual(result.delegations.map(({ zone, reason }) => ({ zone, reason })), [{ zone: 'dev.example.com', reason: 'ZONE_LAME' }]);
+    assert.equal(result.severity, 'warning');
+});
+
+test('サブゾーンの委任先のネームサーバーを 1 台ずつ確認し、そのドメイン名の失効も調べる', async () => {
+    const { dependencies } = delegatedSubzoneWorld({
+        delegation: [{ ns: 'ns.dns-host.net' }, { ns: 'ns1.gone-dns.com' }],
+        zones: [{
+            name: 'dev.example.com', ip: '203.0.113.60',
+            records: [{ type: 'A', name: 'app.dev.example.com', data: '192.0.2.9' }]
+        }]
+    });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    const delegation = result.delegations[0];
+
+    assert.equal(delegation.zone, 'dev.example.com');
+    assert.equal(delegation.reason, 'ZONE_NS_UNREACHABLE');
+    assert.deepEqual(delegation.nameserverChecks.map(({ nsName, status }) => ({ nsName, status })), [
+        { nsName: 'ns.dns-host.net', status: 'OK' },
+        { nsName: 'ns1.gone-dns.com', status: 'NO_ADDRESS' }
+    ]);
+    const domains = byDomain(result);
+    assert.equal(domains['gone-dns.com'].severity, 'danger');
+    assert.deepEqual(domains['gone-dns.com'].referenceTypes, ['NS_SUBZONE']);
+    assert.equal(result.severity, 'danger');
+});
+
 test('RDAP の結果で判定を補う', async () => {
     const { dependencies } = healthyWorld({
         exampleNs: ['ns1.dns-host.net', 'ns1.old-dns.net', 'ns1.held-dns.net']
