@@ -97,9 +97,11 @@ DNS 用語は [JPRS 用語辞典](https://jprs.jp/glossary/dic.html) および [
 Node.js 18 以降が必要です。
 
 ```sh
-npm install
+npm ci
 npm start
 ```
+
+`npm ci` は `package-lock.json` に記録されたバージョン (dns-self-resolver はコミットハッシュ) どおりに依存パッケージを導入します。`npm install` は lock を書き換えることがあるため、本番環境では使わないでください。依存パッケージを更新するときは、開発環境で `package.json` を変更して `npm install` を実行し、`package-lock.json` の差分 (dns-self-resolver の `resolved` のコミットハッシュなど) を確認してからコミットします。
 
 既定では `127.0.0.1:3004` で HTTP を待ち受けます。変更する場合は `HOST` と `PORT` を指定します。RDAP の問い合わせを行わない場合は `RDAP_DISABLED=1` を指定します。サブドメイン検査を有効にする場合は `SUBDOMAIN_CHECK_ENABLED=1` を指定します。CT ログの問い合わせだけを無効にする場合は `CT_DISABLED=1` を指定します。
 
