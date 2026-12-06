@@ -385,6 +385,199 @@ test('ゾーンの確認が中断された場合は、lame とは判定しない
     assert.deepEqual(evaluateZone({ apex: null, childStatus: null }), {});
 });
 
+function multiNsWorld(secondNs) {
+    return buildWorld({
+        comDelegations: { 'example.com': [{ ns: 'ns.example.com', ip: '198.51.100.10' }, { ns: 'ns2.example.com', ip: '203.0.113.77' }] },
+        extraZones: [
+            {
+                name: 'example.com', ip: '198.51.100.10',
+                records: [
+                    { type: 'NS', name: 'example.com', data: 'ns.example.com' },
+                    { type: 'NS', name: 'example.com', data: 'ns2.example.com' },
+                    { type: 'A', name: 'ns.example.com', data: '198.51.100.10' },
+                    { type: 'A', name: 'example.com', data: '192.0.2.1' }
+                ]
+            },
+            ...(secondNs ? [{ name: 'example.com', ip: '203.0.113.77', ...secondNs }] : [])
+        ]
+    });
+}
+
+test('ゾーンのネームサーバーの一部だけが権威を持って応答しない場合は、部分的な lame として warning とする', async () => {
+    const { dependencies } = multiNsWorld({ rcode: 'REFUSED' });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+
+    assert.equal(result.zone.childStatus, 'ANSWER');
+    assert.equal(result.zone.severity, 'warning');
+    assert.equal(result.zone.reason, 'ZONE_PARTIALLY_LAME');
+    assert.deepEqual(result.zone.nameserverChecks.map(({ nsName, status, error }) => ({ nsName, status, error })), [
+        { nsName: 'ns.example.com', status: 'OK', error: undefined },
+        { nsName: 'ns2.example.com', status: 'LAME', error: 'REFUSED' }
+    ]);
+    assert.equal(result.severity, 'warning');
+});
+
+test('ネームサーバーの一部に到達できないだけの場合は caution とする', async () => {
+    const { dependencies } = multiNsWorld(null);
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+
+    assert.equal(result.zone.reason, 'ZONE_NS_UNREACHABLE');
+    assert.equal(result.zone.severity, 'caution');
+    assert.equal(result.zone.nameserverChecks.find(server => server.nsName === 'ns2.example.com').status, 'UNREACHABLE');
+});
+
+function delegatedSubzoneWorld({ delegation, zones, wwwCname = true }) {
+    return buildWorld({
+        comDelegations: { 'example.com': [{ ns: 'ns.example.com', ip: '198.51.100.10' }] },
+        netDelegations: dnsHostDelegation,
+        extraZones: [
+            {
+                name: 'example.com', ip: '198.51.100.10',
+                delegations: { 'dev.example.com': delegation },
+                records: [
+                    { type: 'NS', name: 'example.com', data: 'ns.example.com' },
+                    { type: 'A', name: 'ns.example.com', data: '198.51.100.10' },
+                    { type: 'A', name: 'example.com', data: '192.0.2.1' },
+                    ...(wwwCname ? [{ type: 'CNAME', name: 'www.example.com', data: 'app.dev.example.com' }] : [])
+                ]
+            },
+            dnsHostZone,
+            ...zones
+        ],
+        nameserverAddresses: { 'ns.dns-host.net': ['203.0.113.60'] }
+    });
+}
+
+const lameDevZone = {
+    delegation: [{ ns: 'ns.dev.example.com', ip: '203.0.113.9' }],
+    zones: [{ name: 'dev.example.com', ip: '203.0.113.9', rcode: 'REFUSED' }]
+};
+
+test('名前解決の途中で見つかったサブゾーンの委任先が応答しない場合は、サブゾーンの lame として warning とする', async () => {
+    const { dependencies } = delegatedSubzoneWorld(lameDevZone);
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+
+    assert.equal(result.zone.apex, 'example.com');
+    assert.equal(result.zone.severity, undefined);
+    assert.equal(result.delegations.length, 1);
+    assert.equal(result.delegations[0].zone, 'dev.example.com');
+    assert.equal(result.delegations[0].parentZone, 'example.com');
+    assert.equal(result.delegations[0].severity, 'warning');
+    assert.equal(result.delegations[0].reason, 'ZONE_LAME');
+    assert.ok(result.references.some(reference =>
+        reference.type === 'NS_SUBZONE' && reference.owner === 'dev.example.com' && reference.value === 'ns.dev.example.com'));
+    assert.equal(result.severity, 'warning');
+});
+
+test('指定したサブドメインが lame なサブゾーンの場合も warning とする', async () => {
+    const { dependencies } = delegatedSubzoneWorld({ ...lameDevZone, wwwCname: false });
+    const withoutSubdomains = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    assert.deepEqual(withoutSubdomains.delegations, []);
+    assert.equal(withoutSubdomains.severity, 'ok');
+
+    const result = await checkDomain('example.com', {
+        ...dependencies,
+        requestedSubdomains: ['dev.example.com'],
+        now: () => NOW
+    });
+    assert.deepEqual(result.delegations.map(({ zone, reason }) => ({ zone, reason })), [{ zone: 'dev.example.com', reason: 'ZONE_LAME' }]);
+    assert.equal(result.severity, 'warning');
+});
+
+test('サブゾーンの委任先のネームサーバーを 1 台ずつ確認し、そのドメイン名の失効も調べる', async () => {
+    const { dependencies } = delegatedSubzoneWorld({
+        delegation: [{ ns: 'ns.dns-host.net' }, { ns: 'ns1.gone-dns.com' }],
+        zones: [{
+            name: 'dev.example.com', ip: '203.0.113.60',
+            records: [{ type: 'A', name: 'app.dev.example.com', data: '192.0.2.9' }]
+        }]
+    });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    const delegation = result.delegations[0];
+
+    assert.equal(delegation.zone, 'dev.example.com');
+    assert.equal(delegation.reason, 'ZONE_NS_UNREACHABLE');
+    assert.deepEqual(delegation.nameserverChecks.map(({ nsName, status }) => ({ nsName, status })), [
+        { nsName: 'ns.dns-host.net', status: 'OK' },
+        { nsName: 'ns1.gone-dns.com', status: 'NO_ADDRESS' }
+    ]);
+    const domains = byDomain(result);
+    assert.equal(domains['gone-dns.com'].severity, 'danger');
+    assert.deepEqual(domains['gone-dns.com'].referenceTypes, ['NS_SUBZONE']);
+    assert.equal(result.severity, 'danger');
+});
+
+test('MX・SPF・DMARC が参照するドメイン名を集め、失効を調べる', async () => {
+    const { dependencies } = healthyWorld({
+        exampleRecords: [
+            { type: 'MX', name: 'example.com', data: { preference: 10, exchange: 'mx.gone-mail.com' } },
+            { type: 'TXT', name: 'example.com', data: ['v=spf1 include:_spf.dns-host.net a:web.gone-a.com/24 ', 'exists:%{i}.macro.com -all'] },
+            { type: 'TXT', name: 'example.com', data: ['google-site-verification=xyz'] },
+            { type: 'TXT', name: '_dmarc.example.com', data: ['v=DMARC1; p=reject; rua=mailto:dmarc@reports.gone-report.com!10m,mailto:a@example.com'] }
+        ]
+    });
+    const query = dependencies.queryDirectlyUDP;
+    dependencies.queryDirectlyUDP = async (name, serverIp, ...rest) => {
+        if (serverIp === '203.0.113.53' && name === '_spf.dns-host.net' && rest[1] === 'TXT') {
+            return { rcode: 'NOERROR', flags: 0x400, answers: [{ type: 'TXT', name, data: [Buffer.from('v=spf1 include:spf.gone-spf.com ~all')] }], authorities: [], additionals: [] };
+        }
+        return query(name, serverIp, ...rest);
+    };
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+    const pick = type => result.references.filter(reference => reference.type === type).map(({ owner, value }) => `${owner}>${value}`);
+
+    assert.deepEqual(pick('MX'), ['example.com>mx.gone-mail.com']);
+    assert.deepEqual(pick('SPF'), ['example.com>_spf.dns-host.net', 'example.com>web.gone-a.com', '_spf.dns-host.net>spf.gone-spf.com']);
+    assert.deepEqual(pick('DMARC'), ['_dmarc.example.com>reports.gone-report.com', '_dmarc.example.com>example.com']);
+    const domains = byDomain(result);
+    for (const [domain, type] of [['gone-mail.com', 'MX'], ['gone-a.com', 'SPF'], ['gone-spf.com', 'SPF'], ['gone-report.com', 'DMARC']]) {
+        assert.equal(domains[domain].severity, 'danger', domain);
+        assert.deepEqual(domains[domain].referenceTypes, [type], domain);
+    }
+    assert.equal(result.severity, 'danger');
+    assert.deepEqual(result.mail, { failed: [], spfLookupLimitReached: false });
+    assert.equal(result.incomplete, false);
+});
+
+test('null MX は参照として扱わず、SPF の include は上限までたどる', async () => {
+    const spfChain = Array.from({ length: 12 }, (_, index) => ({
+        type: 'TXT', name: `s${index}.example.com`, data: [`v=spf1 include:s${index + 1}.example.com -all`]
+    }));
+    const { dependencies } = healthyWorld({
+        exampleRecords: [
+            { type: 'MX', name: 'example.com', data: { preference: 0, exchange: '.' } },
+            { type: 'TXT', name: 'example.com', data: ['v=spf1 include:s0.example.com -all'] },
+            ...spfChain
+        ]
+    });
+    const result = await checkDomain('example.com', { ...dependencies, now: () => NOW });
+
+    assert.ok(!result.references.some(reference => reference.type === 'MX'));
+    assert.equal(result.mail.spfLookupLimitReached, true);
+    assert.equal(result.incomplete, true);
+});
+
+test('存在しない TLD のドメイン名は登録可能とせず、TLD がないと示す', async () => {
+    const { dependencies } = healthyWorld({ wwwTarget: 'cdn.old-host.cmo' });
+    let rdapDomains = [];
+    const result = await checkDomain('example.com', {
+        ...dependencies,
+        lookupRdap: async domain => {
+            rdapDomains.push(domain);
+            return { status: 'UNSUPPORTED' };
+        },
+        now: () => NOW
+    });
+    const typo = byDomain(result)['old-host.cmo'];
+    assert.equal(typo.dns.status, 'TLD_NOT_FOUND');
+    assert.equal(typo.severity, 'warning');
+    assert.deepEqual(typo.reasons, ['TLD_NOT_FOUND']);
+    assert.ok(!rdapDomains.includes('old-host.cmo'));
+    const cname = result.references.find(reference => reference.type === 'CNAME' && reference.value === 'cdn.old-host.cmo');
+    assert.equal(cname.severity, undefined);
+    assert.equal(result.severity, 'warning');
+});
+
 test('RDAP の結果で判定を補う', async () => {
     const { dependencies } = healthyWorld({
         exampleNs: ['ns1.dns-host.net', 'ns1.old-dns.net', 'ns1.held-dns.net']
@@ -458,7 +651,7 @@ test('指定したサブドメインの CNAME をたどり、宙に浮いた参�
     assert.ok(!world.queries.some(query => query.startsWith('198.41.0.4|') && /(shop|app|blog|plain|missing)\.example\.com/.test(query)));
 });
 
-test('HTTP 検査は許可された入力ドメイン内の CNAME 参照元だけを確認し、判定は変えない', async () => {
+test('HTTP 検査は許可された入力ドメイン内の CNAME 参照元だけを確認し、本文で判別できるサービスでなければ判定は変えない', async () => {
     const world = healthyWorld();
     const checkedNames = [];
     const result = await checkDomain('example.com', {
@@ -486,6 +679,48 @@ test('HTTP 検査は許可された入力ドメイン内の CNAME 参照元だ�
     assert.equal(result.httpChecks.checked, 1);
     assert.equal(result.severity, 'ok');
     assert.equal(result.incomplete, false);
+});
+
+test('HTTP 検査で、削除されたリソースを示す本文が返った CNAME はテイクオーバー可能として危険とする', async () => {
+    const world = healthyWorld({
+        exampleRecords: [
+            { type: 'CNAME', name: 'files.example.com', data: 'files.example.com.s3.amazonaws.com' },
+            { type: 'CNAME', name: 'blog.example.com', data: 'cdn.dns-host.net' }
+        ]
+    });
+    const requests = [];
+    const result = await checkDomain('example.com', {
+        ...world.dependencies,
+        requestedSubdomains: ['files.example.com', 'blog.example.com'],
+        httpCheck: true,
+        httpCheckEnabled: true,
+        httpCheckAllowedDomains: ['example.com'],
+        lookupHttpAddresses: async () => [{ address: '8.8.8.8', family: 4 }],
+        requestHttpStatus: async (hostname, scheme, _address, _signal, dependencies) => {
+            requests.push(`${hostname} ${scheme} ${dependencies.httpReadBody === true ? 'GET' : 'HEAD'}`);
+            if (hostname === 'files.example.com' && scheme === 'http') {
+                return { status: 'RESPONSE', statusCode: 404, body: '<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>' };
+            }
+            if (scheme === 'https' && hostname === 'files.example.com') return { status: 'ERROR', error: 'CONNECTION_ERROR' };
+            return { status: 'RESPONSE', statusCode: 200, body: 'ok' };
+        },
+        now: () => NOW
+    });
+
+    assert.deepEqual(requests.sort(), [
+        'blog.example.com http HEAD', 'blog.example.com https HEAD',
+        'files.example.com http GET', 'files.example.com https GET',
+        'www.example.com http HEAD', 'www.example.com https HEAD'
+    ]);
+    const files = result.httpChecks.results.find(item => item.name === 'files.example.com');
+    assert.deepEqual(files.fingerprint, { service: 'AWS S3', matched: true, scheme: 'http' });
+    assert.equal(files.http.body, undefined);
+    const reference = result.references.find(item => item.type === 'CNAME' && item.owner === 'files.example.com');
+    assert.equal(reference.severity, 'danger');
+    assert.equal(reference.reason, 'TAKEOVER_FINGERPRINT');
+    assert.equal(reference.service, 'AWS S3');
+    assert.equal(result.severity, 'danger');
+    assert.equal(result.httpChecks.results.find(item => item.name === 'blog.example.com').fingerprint, undefined);
 });
 
 test('HTTP 検査は一度に確認する CNAME 参照元を10件までに制限する', async () => {

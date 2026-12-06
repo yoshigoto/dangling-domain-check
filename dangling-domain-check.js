@@ -27,8 +27,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MAX_QUERIES_PER_CHECK = 1000;
 const CHECK_TIMEOUT_MS = 60000;
 // 1 回の検査で調べる登録単位のドメイン数の上限。
-const MAX_REGISTRABLE_DOMAINS = 20;
+const MAX_REGISTRABLE_DOMAINS = 30;
 const MAX_CNAME_CHAIN = 8;
+// SPF の include と redirect をたどって TXT レコードを問い合わせる回数の上限 (RFC 7208 の DNS 問い合わせ数の上限と同じ)。
+const SPF_MAX_LOOKUPS = 10;
 // サブドメインも調べる場合の上限。調べる名前が増えるため、DNS メッセージ数と登録単位のドメイン数の上限を広げる。
 const MAX_SUBDOMAINS = 100;
 const MAX_QUERIES_WITH_SUBDOMAINS = 2500;
@@ -38,6 +40,8 @@ const MAX_HTTP_CHECK_NAMES = 10;
 const HTTP_CHECK_CONCURRENCY = 2;
 const HTTP_LOOKUP_TIMEOUT_MS = 4000;
 const HTTP_REQUEST_TIMEOUT_MS = 4000;
+// テイクオーバーの判別のために読む応答本文の上限。
+const HTTP_FINGERPRINT_BODY_BYTES = 64 * 1024;
 // ipaddr.js 1.9.1 は一部の非グローバル到達可能な特殊用途範囲を unicast とするため、明示的に除外する。
 const NON_GLOBAL_HTTP_ADDRESS_RANGES = [
     '198.18.0.0/15',
@@ -54,6 +58,11 @@ const MAX_REFERRAL_DEPTH = 16;
 // 1 段の委任で問い合わせるサーバーアドレス数と、glue のない NS 名を解決する数の上限。
 const MAX_SERVER_ATTEMPTS_PER_STEP = 6;
 const MAX_GLUELESS_NS_PER_STEP = 4;
+// ゾーンのネームサーバーを 1 台ずつ確認するときの、ネームサーバー名の数と 1 台あたりのアドレス数の上限。
+const MAX_NAMESERVERS_PER_ZONE = 8;
+const MAX_ADDRESSES_PER_NAMESERVER = 2;
+// 名前解決の途中で見つかった、登録単位のドメイン名より下のゾーンの委任を調べる数の上限。
+const MAX_DELEGATIONS = 20;
 const PROBE_CONCURRENCY = 4;
 const EXPIRY_WARNING_DAYS = 30;
 const AUTHORITATIVE_ANSWER = 0x400;
@@ -101,6 +110,41 @@ const TAKEOVER_NXDOMAIN_SERVICES = [
     },
     { service: 'AWS Elastic Beanstalk', suffixes: ['elasticbeanstalk.com'] },
     { service: 'Discourse', suffixes: ['trydiscourse.com'] }
+];
+
+// CNAME の参照先のサービスで、リソースが削除されたときに返す本文から、第三者が同じ名前のリソースを作り直せると判断できるもの。
+// can-i-take-over-xyz (https://github.com/EdOverflow/can-i-take-over-xyz, CC BY 4.0) の fingerprints.json
+// (commit 5bd4e12837911c8475486f1da922c9b9c706e632) で "Vulnerable" とされ、CNAME の参照先と本文の両方で判別できるものに限る。
+const APOSTROPHE = "(?:'|&#39;|&#x27;|&rsquo;|\u2019)";
+const TAKEOVER_HTTP_FINGERPRINTS = [
+    {
+        service: 'AWS S3',
+        hostPattern: /(?:^|\.)s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com(?:\.cn)?$/,
+        bodyPattern: /The specified bucket does not exist|<Code>NoSuchBucket<\/Code>/
+    },
+    { service: 'Agile CRM', suffixes: ['agilecrm.com'], bodyPattern: /Sorry, this page is no longer available\./ },
+    { service: 'Airee.ru', suffixes: ['airee.ru'], bodyPattern: /Ошибка 402\. Сервис Айри\.рф не оплачен/ },
+    { service: 'Anima', suffixes: ['animaapp.io'], bodyPattern: /The page you were looking for does not exist\./ },
+    { service: 'Bitbucket', suffixes: ['bitbucket.io'], bodyPattern: /Repository not found/ },
+    { service: 'Gemfury', suffixes: ['furyns.com'], bodyPattern: /404: This page could not be found\./ },
+    { service: 'Ghost', suffixes: ['ghost.io'], bodyPattern: /Site unavailable\.|Failed to resolve DNS path for this host/ },
+    { service: 'HatenaBlog', suffixes: ['hatenablog.com'], bodyPattern: /404 Blog is not found/ },
+    { service: 'Help Juice', suffixes: ['helpjuice.com'], bodyPattern: new RegExp(`We could not find what you${APOSTROPHE}re looking for\\.`) },
+    { service: 'Help Scout', suffixes: ['helpscoutdocs.com'], bodyPattern: /No settings were found for this company:/ },
+    { service: 'JetBrains YouTrack', suffixes: ['youtrack.cloud'], bodyPattern: /is not a registered InCloud YouTrack/ },
+    { service: 'Ngrok', suffixes: ['ngrok.io'], bodyPattern: /Tunnel \S+\.ngrok\.io not found/ },
+    { service: 'Readme.io', suffixes: ['readme.io'], bodyPattern: /The creators of this project are still working on making everything perfect!/ },
+    { service: 'Strikingly', suffixes: ['s.strikinglydns.com'], bodyPattern: /PAGE NOT FOUND\./ },
+    { service: 'Surge.sh', suffixes: ['surge.sh'], bodyPattern: /project not found/ },
+    { service: 'SurveySparrow', suffixes: ['surveysparrow.com'], bodyPattern: /Account not found\./ },
+    { service: 'Uberflip', suffixes: ['read.uberflip.com'], bodyPattern: new RegExp(`The URL you${APOSTROPHE}ve accessed does not provide a hub\\.`) },
+    { service: 'Uptimerobot', suffixes: ['stats.uptimerobot.com'], bodyPattern: /page not found/ },
+    { service: 'WordPress.com', suffixes: ['wordpress.com'], bodyPattern: /Do you want to register [^<\s]*\.wordpress\.com\?/ },
+    {
+        service: 'Worksites',
+        suffixes: ['worksites.net'],
+        bodyPattern: new RegExp(`Hello! Sorry, but the website you${APOSTROPHE}re looking for doesn${APOSTROPHE}t exist\\.`)
+    }
 ];
 
 const indexHtml = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
@@ -191,6 +235,7 @@ function requestHttpStatus(hostname, scheme, address, signal, dependencies = {})
     const client = scheme === 'https' ? https : http;
     const port = dependencies.httpPorts?.[scheme] || (scheme === 'https' ? 443 : 80);
     const timeoutMs = dependencies.httpRequestTimeoutMs ?? HTTP_REQUEST_TIMEOUT_MS;
+    const readBody = dependencies.httpReadBody === true;
     const pinnedLookup = (_requestedHostname, options, callback) => {
         const result = { address: address.address, family: address.family || isIP(address.address) };
         if (options?.all) callback(null, [result]);
@@ -212,14 +257,38 @@ function requestHttpStatus(hostname, scheme, address, signal, dependencies = {})
                 hostname,
                 port,
                 path: '/',
-                method: 'HEAD',
+                method: readBody ? 'GET' : 'HEAD',
+                headers: readBody ? { Accept: 'text/html,*/*', 'Accept-Encoding': 'identity' } : {},
                 agent: false,
                 signal,
                 lookup: pinnedLookup
             }, response => {
                 const statusCode = response.statusCode;
-                response.destroy();
-                finish({ status: 'RESPONSE', statusCode });
+                if (!readBody) {
+                    response.destroy();
+                    finish({ status: 'RESPONSE', statusCode });
+                    return;
+                }
+                // テイクオーバーの判別に使う先頭部分だけを読み、残りは読まずに接続を閉じる。
+                const chunks = [];
+                let length = 0;
+                const done = () => {
+                    finish({ status: 'RESPONSE', statusCode, body: Buffer.concat(chunks).toString('utf8') });
+                    response.destroy();
+                };
+                const failed = error => {
+                    finish({ status: 'ERROR', error: httpError(error, signal) });
+                    response.destroy();
+                };
+                response.on('data', chunk => {
+                    const remaining = HTTP_FINGERPRINT_BODY_BYTES - length;
+                    chunks.push(chunk.subarray(0, remaining));
+                    length += Math.min(chunk.length, remaining);
+                    if (length >= HTTP_FINGERPRINT_BODY_BYTES) done();
+                });
+                response.once('end', done);
+                response.once('aborted', () => failed());
+                response.once('error', failed);
             });
         } catch (error) {
             finish({ status: 'ERROR', error: httpError(error, signal) });
@@ -266,7 +335,20 @@ async function requestHttpStatusWithFallback(hostname, scheme, addresses, signal
     return lastResult || { status: 'ERROR', error: 'CONNECTION_ERROR' };
 }
 
-async function probeHttpHostname(hostname, dependencies, signal) {
+// fingerprint を指定した場合は、本文を取得して、削除されたリソースを示す応答かどうかを調べる。本文は結果に含めない。
+async function probeHttpHostname(hostname, dependencies, signal, fingerprint = null) {
+    const result = await probeHttpHostnameStatus(hostname, dependencies, signal, fingerprint);
+    const strip = ({ body, ...status }) => status;
+    const output = { name: hostname, http: strip(result.http), https: strip(result.https) };
+    if (fingerprint) {
+        const scheme = ['https', 'http'].find(item =>
+            typeof result[item].body === 'string' && fingerprint.bodyPattern.test(result[item].body));
+        output.fingerprint = { service: fingerprint.service, matched: Boolean(scheme), ...(scheme ? { scheme } : {}) };
+    }
+    return output;
+}
+
+async function probeHttpHostnameStatus(hostname, dependencies, signal, fingerprint) {
     if (signal?.aborted) {
         const status = { status: 'ERROR', error: 'ABORTED' };
         return { name: hostname, http: status, https: status };
@@ -294,8 +376,9 @@ async function probeHttpHostname(hostname, dependencies, signal) {
         const status = { status: 'ERROR', error: 'ABORTED' };
         return { name: hostname, http: status, https: status };
     }
+    const requestDependencies = fingerprint ? { ...dependencies, httpReadBody: true } : dependencies;
     const [httpStatus, httpsStatus] = await Promise.all(['http', 'https'].map(scheme =>
-        requestHttpStatusWithFallback(hostname, scheme, addresses, signal, dependencies)
+        requestHttpStatusWithFallback(hostname, scheme, addresses, signal, requestDependencies)
     ));
     return { name: hostname, http: httpStatus, https: httpsStatus };
 }
@@ -370,6 +453,7 @@ function createCheckContext(dependencies, signal, maxQueries = MAX_QUERIES_PER_C
         cache,
         signal,
         queryBudget,
+        delegations: new Map(),
         rootServers: dependencies.rootServers || ROOT_SERVER_IPS
     };
 }
@@ -477,7 +561,13 @@ async function walkFromRoot(queryName, qType, ctx, start = null) {
         }
         const nsRecords = nsAuthorities.filter(record => normalizeDnsName(record.name) === delegatedZone);
         const referral = buildReferralCandidates(nsRecords, response.additionals || [], delegatedZone, zone);
-        referrals.push({ zone: delegatedZone, parentZone: zone, nsNames: referral.nsNames, candidates: referral.candidates });
+        const delegation = { zone: delegatedZone, parentZone: zone, nsNames: referral.nsNames, candidates: referral.candidates };
+        referrals.push(delegation);
+        // 登録単位のドメイン名より下のゾーンへの委任 (サブゾーン) は、委任先のゾーンが削除されると乗っ取りの対象になるため記録する。
+        const registrable = getRegistrableDomain(delegatedZone);
+        if (registrable && delegatedZone !== registrable && !ctx.delegations?.has(delegatedZone)) {
+            ctx.delegations?.set(delegatedZone, delegation);
+        }
         candidates = referral.candidates;
         zone = delegatedZone;
     }
@@ -486,11 +576,117 @@ async function walkFromRoot(queryName, qType, ctx, start = null) {
 
 // 親ゾーンから委任されたゾーンの権威サーバーが応答しない場合 (lame delegation)、
 // DNS 事業者側でゾーンが削除されていれば、同じ名前のゾーンを第三者が作成して乗っ取れる可能性がある。
+// 一部のネームサーバーだけが応答しない場合も、その事業者でゾーンを作成されると問い合わせの一部を乗っ取られる。
 // 中断や上限による未確認は、不完全な結果として別に示すため、ここでは判定しない。
+const INTERRUPTED_STATUSES = ['ABORTED', 'QUERY_LIMIT_EXCEEDED', 'MAX_DEPTH'];
+const FAILED_NAMESERVER_STATUSES = ['LAME', 'UNREACHABLE', 'NO_ADDRESS'];
+
+function evaluateDelegation({ childStatus = null, nameserverChecks = [] }) {
+    if (childStatus && INTERRUPTED_STATUSES.includes(childStatus)) return {};
+    if (childStatus && !['ANSWER', 'NODATA', 'CNAME'].includes(childStatus)
+        && !nameserverChecks.some(server => server.status === 'OK')) {
+        return { severity: 'warning', reason: 'ZONE_LAME' };
+    }
+    if (!childStatus && nameserverChecks.length > 0
+        && nameserverChecks.every(server => FAILED_NAMESERVER_STATUSES.includes(server.status))) {
+        return { severity: 'warning', reason: 'ZONE_LAME' };
+    }
+    if (nameserverChecks.some(server => server.status === 'LAME')) return { severity: 'warning', reason: 'ZONE_PARTIALLY_LAME' };
+    if (nameserverChecks.some(server => server.status === 'UNREACHABLE' || server.status === 'NO_ADDRESS')) {
+        return { severity: 'caution', reason: 'ZONE_NS_UNREACHABLE' };
+    }
+    return {};
+}
+
 function evaluateZone(zone) {
-    const status = zone.childStatus;
-    if (!zone.apex || !status || ['ANSWER', 'NODATA', 'CNAME', 'ABORTED', 'QUERY_LIMIT_EXCEEDED', 'MAX_DEPTH'].includes(status)) return {};
-    return { severity: 'warning', reason: 'ZONE_LAME' };
+    if (!zone.apex || !zone.childStatus) return {};
+    return evaluateDelegation(zone);
+}
+
+// ネームサーバーが、そのゾーンについて権威を持って応答するか。REFUSED などの応答は lame、通信できない場合は到達不能とする。
+function classifyZoneResponse(response) {
+    if (response?.error) {
+        return { status: INTERRUPTED_STATUSES.includes(response.error) ? 'UNKNOWN' : 'UNREACHABLE', error: response.error };
+    }
+    if (response?.rcode && response.rcode !== 'NOERROR') return { status: 'LAME', error: response.rcode };
+    if ((response?.flags & AUTHORITATIVE_ANSWER) === 0) return { status: 'LAME', error: 'NOT_AUTHORITATIVE' };
+    return { status: 'OK' };
+}
+
+async function checkZoneNameserver(zoneName, nsName, glueAddresses, ctx) {
+    const interrupted = () => ctx.signal?.aborted || ctx.queryBudget.exhausted;
+    const unknown = () => ({ nsName, status: 'UNKNOWN', error: ctx.signal?.aborted ? 'ABORTED' : 'QUERY_LIMIT_EXCEEDED' });
+    if (interrupted()) return unknown();
+    let addresses = glueAddresses;
+    if (addresses.length === 0) {
+        addresses = await ctx.resolveNs(nsName);
+        if (addresses.length === 0) return interrupted() ? unknown() : { nsName, status: 'NO_ADDRESS' };
+    }
+    // IPv6 で通信できない環境でも確認できるよう、IPv4 のアドレスを先に試す。
+    const ordered = [...new Set(addresses)].sort((a, b) => Number(a.includes(':')) - Number(b.includes(':')));
+    let result = null;
+    for (const ip of ordered.slice(0, MAX_ADDRESSES_PER_NAMESERVER)) {
+        if (interrupted()) return unknown();
+        const response = await ctx.query(zoneName, ip, ctx.cache, 'NS', {});
+        const classified = classifyZoneResponse(response);
+        if (classified.status === 'OK') {
+            const nameservers = (response.answers || [])
+                .filter(record => record.type === 'NS' && normalizeDnsName(record.name) === zoneName)
+                .map(record => normalizeDnsName(record.data));
+            return { nsName, ip, status: 'OK', nameservers };
+        }
+        if (classified.status === 'UNKNOWN') return { nsName, ip, ...classified };
+        // 到達できないアドレスより、lame の応答を返したアドレスの結果を優先して示す。
+        if (!result || classified.status === 'LAME') result = { nsName, ip, ...classified };
+    }
+    return result;
+}
+
+// 委任先のネームサーバーを 1 台ずつ確認する。親ゾーン側の NS に加え、応答した子ゾーン側の NS だけにある名前も確認する。
+async function checkZoneNameservers(zoneName, candidates, ctx) {
+    const glue = new Map();
+    for (const candidate of candidates) {
+        if (!candidate.nsName) continue;
+        if (!glue.has(candidate.nsName)) glue.set(candidate.nsName, []);
+        if (candidate.ip) glue.get(candidate.nsName).push(candidate.ip);
+    }
+    const check = (names, side) => runWithConcurrency(names, PROBE_CONCURRENCY, async nsName => ({
+        side,
+        ...await checkZoneNameserver(zoneName, nsName, glue.get(nsName) || [], ctx)
+    }));
+    const parentNames = [...glue.keys()];
+    const servers = await check(parentNames.slice(0, MAX_NAMESERVERS_PER_ZONE), 'PARENT');
+    const childOnly = [...new Set(servers.flatMap(server => server.nameservers || []))].filter(nsName => !glue.has(nsName));
+    const room = Math.max(0, MAX_NAMESERVERS_PER_ZONE - servers.length);
+    servers.push(...await check(childOnly.slice(0, room), 'CHILD'));
+    return {
+        servers: servers.map(({ nameservers, ...server }) => server),
+        skipped: Math.max(0, parentNames.length - MAX_NAMESERVERS_PER_ZONE) + Math.max(0, childOnly.length - room)
+    };
+}
+
+// 名前解決の途中で見つかったサブゾーンの委任を調べる。入力したドメイン名の登録単位の下のゾーンを優先する。
+async function checkDelegations(ctx, apex, targetRegistrable, references) {
+    const owned = delegation => Boolean(targetRegistrable) && isSubdomainOrEqual(delegation.zone, targetRegistrable);
+    const ordered = [...ctx.delegations.values()]
+        .filter(delegation => delegation.zone !== apex)
+        .sort((a, b) => Number(owned(b)) - Number(owned(a)) || (a.zone < b.zone ? -1 : 1));
+    const selected = ordered.slice(0, MAX_DELEGATIONS);
+    selected.forEach(delegation => delegation.nsNames.forEach(nsName => references.push({
+        type: 'NS_SUBZONE', owner: delegation.zone, value: nsName
+    })));
+    const delegations = await runWithConcurrency(selected, PROBE_CONCURRENCY, async delegation => {
+        const item = { zone: delegation.zone, parentZone: delegation.parentZone, nameservers: delegation.nsNames, nameserverChecks: [] };
+        if (ctx.signal?.aborted || ctx.queryBudget.exhausted) return item;
+        const { servers, skipped } = await checkZoneNameservers(delegation.zone, delegation.candidates, ctx);
+        item.nameserverChecks = servers;
+        servers.filter(server => server.side === 'CHILD').forEach(server => references.push({
+            type: 'NS_SUBZONE', owner: delegation.zone, value: server.nsName
+        }));
+        if (skipped > 0) item.skippedNameservers = skipped;
+        return Object.assign(item, evaluateDelegation(item));
+    });
+    return { delegations, skipped: ordered.length - selected.length };
 }
 
 async function collectReferences(target, ctx) {
@@ -506,6 +702,7 @@ async function collectReferences(target, ctx) {
         parentNs: [],
         childNs: [],
         childStatus: null,
+        nameserverChecks: [],
         targetOutcome: nsWalk.outcome,
         targetError: nsWalk.error || null
     };
@@ -536,6 +733,11 @@ async function collectReferences(target, ctx) {
     }
 
     if (apexReached && !ctx.signal?.aborted && !ctx.queryBudget.exhausted) {
+        const { servers, skipped } = await checkZoneNameservers(zone.apex, apexReferral.candidates, ctx);
+        zone.nameserverChecks = servers;
+        if (skipped > 0) zone.skippedNameservers = skipped;
+    }
+    if (apexReached && !ctx.signal?.aborted && !ctx.queryBudget.exhausted) {
         Object.assign(zone, evaluateZone(zone));
     }
 
@@ -547,7 +749,125 @@ async function collectReferences(target, ctx) {
     const zoneStart = zone.apex && apexReferral?.zone === zone.apex
         ? { zone: zone.apex, candidates: apexReferral.candidates }
         : null;
-    return { zone, references, targetRegistrable, zoneStart };
+    const mail = await collectMailReferences(target, targetRegistrable, ctx, references, zoneStart);
+    return { zone, references, targetRegistrable, zoneStart, mail };
+}
+
+function txtRecordText(data) {
+    return (Array.isArray(data) ? data : [data])
+        .map(part => Buffer.isBuffer(part) || part instanceof Uint8Array ? Buffer.from(part).toString('utf8') : String(part ?? ''))
+        .join('');
+}
+
+// SPF や DMARC に書かれたドメイン名。マクロ (%{...}) を含む名前は問い合わせ時に決まるため対象外とする。
+function normalizeRecordDomain(value) {
+    const raw = String(value || '').trim();
+    if (!raw || raw.includes('%')) return '';
+    // _spf.example.com のように、ホスト名ではない名前にはアンダースコアが使われる。
+    const name = normalizeDnsName(raw.replace(/(?:\/\d+)?(?:\/\/\d+)?$/, ''));
+    if (!name || name.length > 253 || !name.includes('.')) return '';
+    return name.split('.').every(label => /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/i.test(label)) ? name : '';
+}
+
+// SPF レコード (RFC 7208) から、他のドメイン名を参照する機構と修飾子を取り出す。
+function parseSpfRecord(text) {
+    const includes = [];
+    const others = [];
+    for (const term of text.trim().split(/\s+/).slice(1)) {
+        const match = /^[+\-~?]?(include|a|mx|exists|ptr):(.+)$/i.exec(term) || /^(redirect|exp)=(.+)$/i.exec(term);
+        if (!match) continue;
+        const domain = normalizeRecordDomain(match[2]);
+        if (!domain) continue;
+        const kind = match[1].toLowerCase();
+        if (kind === 'include' || kind === 'redirect') includes.push(domain);
+        else others.push(domain);
+    }
+    return { includes, others };
+}
+
+// DMARC レコード (RFC 7489) の rua と ruf に書かれた報告先のドメイン名を取り出す。
+function parseDmarcRecord(text) {
+    const domains = [];
+    for (const tag of text.split(';')) {
+        const [key, ...rest] = tag.split('=');
+        if (!['rua', 'ruf'].includes(key.trim().toLowerCase())) continue;
+        for (const uri of rest.join('=').split(',')) {
+            const match = /^\s*mailto:[^@\s]+@([^!\s]+)/i.exec(uri);
+            const domain = match ? normalizeRecordDomain(match[1]) : '';
+            if (domain) domains.push(domain);
+        }
+    }
+    return domains;
+}
+
+// 入力した名前の MX レコード、SPF レコード (include・redirect をたどる)、DMARC の報告先が参照するドメイン名を集める。
+// 失効したドメイン名を第三者が取得すると、メールの受信、なりすましメールの送信、DMARC 報告の受信ができてしまう。
+async function collectMailReferences(target, targetRegistrable, ctx, references, zoneStart) {
+    const failed = [];
+    const walk = async (name, qType) => {
+        let current = name;
+        const visited = new Set([current]);
+        for (let depth = 0; depth <= MAX_CNAME_CHAIN; depth++) {
+            if (ctx.signal?.aborted) return [];
+            const result = await walkFromRoot(current, qType, ctx,
+                zoneStart && isSubdomainOrEqual(current, zoneStart.zone) ? zoneStart : null);
+            if (result.outcome === 'ERROR') {
+                failed.push({ name, type: qType, error: result.error || 'ERROR' });
+                return [];
+            }
+            if (result.outcome !== 'CNAME') return result.outcome === 'ANSWER' ? result.records : [];
+            if (visited.has(result.target)) {
+                failed.push({ name, type: qType, error: 'CNAME_LOOP' });
+                return [];
+            }
+            if (depth === MAX_CNAME_CHAIN) {
+                failed.push({ name, type: qType, error: 'MAX_CNAME_CHAIN' });
+                return [];
+            }
+            visited.add(result.target);
+            current = result.target;
+        }
+        return [];
+    };
+    const addReference = (type, owner, value) => {
+        if (!references.some(reference => reference.type === type && reference.owner === owner && reference.value === value)) {
+            references.push({ type, owner, value });
+        }
+    };
+
+    for (const record of await walk(target, 'MX')) {
+        const exchange = normalizeDnsName(record?.exchange || '');
+        // 「.」を指す MX (null MX, RFC 7505) はメールを受け付けないことを示すため参照ではない。
+        if (exchange && exchange !== '.') addReference('MX', target, exchange);
+    }
+
+    const spfQueue = [target];
+    const spfVisited = new Set();
+    let spfLookups = 0;
+    let spfLookupLimitReached = false;
+    while (spfQueue.length > 0) {
+        const name = spfQueue.shift();
+        if (spfVisited.has(name)) continue;
+        if (spfLookups >= SPF_MAX_LOOKUPS) {
+            spfLookupLimitReached = true;
+            break;
+        }
+        spfVisited.add(name);
+        if (name !== target) spfLookups++;
+        const spf = (await walk(name, 'TXT')).map(txtRecordText).find(text => /^v=spf1(?:\s|$)/i.test(text));
+        if (!spf) continue;
+        const { includes, others } = parseSpfRecord(spf);
+        [...includes, ...others].forEach(domain => addReference('SPF', name, domain));
+        spfQueue.push(...includes);
+    }
+
+    // DMARC レコードがない場合は組織ドメイン (ここでは登録単位のドメイン名) のレコードが使われる。
+    const dmarcNames = [...new Set([target, targetRegistrable].filter(Boolean).map(name => `_dmarc.${name}`))];
+    for (const name of dmarcNames) {
+        const dmarc = (await walk(name, 'TXT')).map(txtRecordText).find(text => /^v=DMARC1\s*(?:;|$)/i.test(text));
+        if (dmarc) parseDmarcRecord(dmarc).forEach(domain => addReference('DMARC', name, domain));
+    }
+    return { failed, spfLookupLimitReached };
 }
 
 // CNAME の連鎖をたどり、それぞれの参照を references に追加する。zoneStart のゾーン内の名前は、そのゾーンの権威サーバーから問い合わせる。
@@ -593,6 +913,9 @@ async function probeRegistrableDomain(domain, ctx) {
         else if (result.outcome === 'ANSWER' || result.outcome === 'NODATA' || result.outcome === 'CNAME') dns.status = 'DELEGATED';
         else dns.status = 'LAME';
         if (result.outcome === 'NXDOMAIN') dns.error = 'NXDOMAIN';
+    } else if (result.outcome === 'NXDOMAIN' && result.zone === '.' && result.referrals.length === 0) {
+        // ルートゾーンが NXDOMAIN を返した場合は TLD が存在しないため、このドメイン名は登録できない (入力の誤りなど)。
+        dns.status = 'TLD_NOT_FOUND';
     } else if (result.outcome === 'NXDOMAIN') {
         dns.status = 'NXDOMAIN';
     } else if (result.outcome === 'ANSWER' || result.outcome === 'CNAME') {
@@ -605,6 +928,8 @@ async function probeRegistrableDomain(domain, ctx) {
 
 const rdapResultCache = new Map();
 let rdapBootstrapCache = null;
+// 取得中の bootstrap。同時に届いた検査で IANA への取得が重複しないよう、取得結果を共有する。
+let rdapBootstrapPending = null;
 
 function setRdapCache(domain, value, ttlMs) {
     if (rdapResultCache.size >= RDAP_CACHE_MAX_ENTRIES) {
@@ -667,9 +992,22 @@ async function fetchJsonLimited(url, signal, fetchImpl, { timeoutMs = RDAP_TIMEO
 
 async function getRdapBootstrap(signal, fetchImpl) {
     if (rdapBootstrapCache && rdapBootstrapCache.expiresAt > Date.now()) return rdapBootstrapCache.services;
+    if (signal?.aborted) return null;
+    if (!rdapBootstrapPending) {
+        rdapBootstrapPending = fetchRdapBootstrap(fetchImpl).finally(() => {
+            rdapBootstrapPending = null;
+        });
+    }
+    // 共有する取得は個々の検査の中断では止めず、中断した検査だけ待つのをやめる。
+    const aborted = signal ? new Promise(resolve => signal.addEventListener('abort', () => resolve(null), { once: true })) : null;
+    const services = await (aborted ? Promise.race([rdapBootstrapPending, aborted]) : rdapBootstrapPending);
+    return signal?.aborted ? null : services;
+}
+
+async function fetchRdapBootstrap(fetchImpl) {
     let services = null;
     try {
-        const { httpStatus, json } = await fetchJsonLimited(RDAP_BOOTSTRAP_URL, signal, fetchImpl);
+        const { httpStatus, json } = await fetchJsonLimited(RDAP_BOOTSTRAP_URL, null, fetchImpl);
         if (httpStatus === 200 && Array.isArray(json?.services)) {
             services = new Map();
             for (const [tlds, urls] of json.services) {
@@ -681,7 +1019,6 @@ async function getRdapBootstrap(signal, fetchImpl) {
     } catch {
         services = null;
     }
-    if (signal?.aborted) return null;
     rdapBootstrapCache = {
         services,
         expiresAt: Date.now() + (services ? RDAP_BOOTSTRAP_TTL_MS : RDAP_BOOTSTRAP_FAILURE_TTL_MS)
@@ -844,6 +1181,8 @@ function evaluateDomain(dns, rdap, now = Date.now()) {
         if (rdap.status === 'FOUND') raise('warning', 'NXDOMAIN_BUT_REGISTERED');
         else if (rdap.status === 'NOT_FOUND') raise('danger', 'NOT_REGISTERED');
         else raise('danger', 'NXDOMAIN');
+    } else if (dns.status === 'TLD_NOT_FOUND') {
+        raise('warning', 'TLD_NOT_FOUND');
     } else if (dns.status === 'NOT_DELEGATED') {
         raise('warning', 'NOT_DELEGATED');
     } else if (dns.status === 'LAME') {
@@ -878,7 +1217,7 @@ function findTakeoverService(hostname) {
 // 参照先のドメイン自体が存在しない場合は、登録単位のドメインの判定で扱うため、ここでは判定しない。
 // 連鎖の途中の名前は別名にすぎないため、内部かどうかは入力したドメインの登録単位と比べる。
 function evaluateCnameReference(reference, registrableDnsStatus, targetRegistrable) {
-    if (reference.targetOutcome !== 'NXDOMAIN' || registrableDnsStatus === 'NXDOMAIN') return {};
+    if (reference.targetOutcome !== 'NXDOMAIN' || registrableDnsStatus === 'NXDOMAIN' || registrableDnsStatus === 'TLD_NOT_FOUND') return {};
     const service = findTakeoverService(reference.value);
     if (service) return { severity: 'danger', reason: 'TAKEOVER_SERVICE', service };
     if (reference.registrableDomain && reference.registrableDomain === targetRegistrable) {
@@ -900,14 +1239,43 @@ async function runWithConcurrency(items, limit, worker) {
     return results;
 }
 
+function findHttpFingerprint(hostname) {
+    const name = normalizeDnsName(hostname);
+    return TAKEOVER_HTTP_FINGERPRINTS.find(({ hostPattern, suffixes }) =>
+        hostPattern ? hostPattern.test(name) : suffixes.some(suffix => isSubdomainOrEqual(name, suffix))) || null;
+}
+
+// CNAME の連鎖をたどり、本文で判別できるサービスを参照している CNAME レコードを探す。
+function findFingerprintReference(owner, references) {
+    const visited = new Set();
+    let current = owner;
+    while (!visited.has(current)) {
+        visited.add(current);
+        const reference = references.find(item => item.type === 'CNAME' && item.owner === current);
+        if (!reference) return null;
+        const fingerprint = findHttpFingerprint(reference.value);
+        if (fingerprint) return { reference, fingerprint };
+        current = reference.value;
+    }
+    return null;
+}
+
 async function checkHttpOwners(target, references, dependencies, signal) {
     const candidates = [...new Set(references
         .filter(reference => reference.type === 'CNAME' && isSubdomainOrEqual(reference.owner, target))
         .map(reference => reference.owner))];
     const selected = candidates.slice(0, MAX_HTTP_CHECK_NAMES);
     const probe = dependencies.probeHttpHostname || probeHttpHostname;
-    const results = await runWithConcurrency(selected, HTTP_CHECK_CONCURRENCY, name =>
-        probe(name, dependencies, signal));
+    const results = await runWithConcurrency(selected, HTTP_CHECK_CONCURRENCY, async name => {
+        const match = findFingerprintReference(name, references);
+        const result = await probe(name, dependencies, signal, match?.fingerprint || null);
+        // 削除されたリソースを示す本文が返った場合は、第三者が同じ名前のリソースを作成できる。
+        if (match && result.fingerprint?.matched) {
+            const reference = references.find(item => item.type === 'CNAME' && item.owner === name);
+            Object.assign(reference, { severity: 'danger', reason: 'TAKEOVER_FINGERPRINT', service: match.fingerprint.service });
+        }
+        return result;
+    });
     const failed = results
         .filter(result => result.http.status !== 'RESPONSE' || result.https.status !== 'RESPONSE')
         .map(({ name, http, https: httpsStatus }) => ({
@@ -984,8 +1352,9 @@ async function checkDomain(target, dependencies = {}) {
     const lookup = dependencies.lookupRdap || lookupRdap;
     const now = dependencies.now ? dependencies.now() : Date.now();
 
-    const { zone, references, targetRegistrable, zoneStart } = await collectReferences(target, ctx);
+    const { zone, references, targetRegistrable, zoneStart, mail } = await collectReferences(target, ctx);
     const subdomains = enumerate ? await enumerateSubdomains(target, zoneStart, ctx, references, dependencies) : null;
+    const { delegations, skipped: skippedDelegations } = await checkDelegations(ctx, zone.apex, targetRegistrable, references);
     references.forEach(reference => {
         reference.registrableDomain = getRegistrableDomain(reference.value);
     });
@@ -997,7 +1366,8 @@ async function checkDomain(target, dependencies = {}) {
 
     const domains = await runWithConcurrency(checkedDomains, PROBE_CONCURRENCY, async domain => {
         const dns = await probeRegistrableDomain(domain, ctx);
-        const rdap = rdapEnabled && !signal?.aborted
+        // 存在しない TLD はレジストリがないため、RDAP には問い合わせない。
+        const rdap = dns.status === 'TLD_NOT_FOUND' ? { status: 'UNSUPPORTED' } : rdapEnabled && !signal?.aborted
             ? await lookup(domain, { signal, fetchImpl: dependencies.fetch })
             : { status: rdapEnabled ? 'ERROR' : 'DISABLED', ...(rdapEnabled ? { detail: 'ABORTED' } : {}) };
         const { severity, reasons } = evaluateDomain(dns, rdap, now);
@@ -1022,7 +1392,7 @@ async function checkDomain(target, dependencies = {}) {
         : null;
     const severityRank = item => SEVERITY_ORDER.indexOf(item.severity || 'ok');
     domains.sort((a, b) => severityRank(b) - severityRank(a));
-    const overall = [...domains, ...references, zone].reduce((worst, item) =>
+    const overall = [...domains, ...references, zone, ...delegations].reduce((worst, item) =>
         severityRank(item) > SEVERITY_ORDER.indexOf(worst) ? item.severity : worst, 'ok');
 
     return {
@@ -1030,6 +1400,9 @@ async function checkDomain(target, dependencies = {}) {
         target,
         targetRegistrable,
         zone,
+        mail,
+        delegations,
+        skippedDelegations,
         references,
         domains,
         skippedDomains,
@@ -1038,6 +1411,8 @@ async function checkDomain(target, dependencies = {}) {
         severity: overall,
         rdapEnabled,
         incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0
+            || mail.failed.length > 0 || mail.spfLookupLimitReached
+            || skippedDelegations > 0 || zone.skippedNameservers > 0 || delegations.some(item => item.skippedNameservers > 0)
             || subdomains?.skipped > 0 || subdomains?.failed.length > 0
             || subdomains?.ct.status === 'ERROR' || subdomains?.ct.partial === true
             || httpChecks?.skipped > 0 || httpChecks?.failed.length > 0,
@@ -1224,6 +1599,7 @@ export {
     evaluateCnameReference,
     evaluateZone,
     evaluateDomain,
+    findHttpFingerprint,
     findTakeoverService,
     getRegistrableDomain,
     lookupCt,
