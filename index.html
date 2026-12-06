@@ -668,7 +668,7 @@ function nameserverStatusText(server) {
 
 function renderDelegations(result) {
     const delegations = [...(result.delegations || [])]
-        .sort((a, b) => ['danger', 'warning', 'caution'].indexOf(b.severity) - ['danger', 'warning', 'caution'].indexOf(a.severity));
+        .sort((a, b) => ['ok', 'caution', 'warning', 'danger'].indexOf(b.severity || 'ok') - ['ok', 'caution', 'warning', 'danger'].indexOf(a.severity || 'ok'));
     if (!delegations.length) return [];
     const rows = delegations.map(delegation => el('tr', {},
         el('td', {}, delegation.severity
