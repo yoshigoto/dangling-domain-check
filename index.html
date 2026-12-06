@@ -260,7 +260,7 @@ const MESSAGES = {
             RENEW_REFERENCE: '参照先のドメイン名の管理者 (DNS 事業者など) に更新の予定を確認してください。更新されない場合は、失効する前に参照を外してください。'
         },
         targetOutcome: {
-            ANSWER: '存在する', NXDOMAIN: '存在しない (NXDOMAIN)', NODATA: 'A レコードなし', CNAME: 'CNAME', CNAME_LOOP: 'CNAME がループ'
+            ANSWER: '存在する', NXDOMAIN: '存在しない (NXDOMAIN)', NODATA: 'A レコードなし (NOERROR)', CNAME: 'CNAME', CNAME_LOOP: 'CNAME がループ'
         },
         targetOutcomeUnknown: '確認できず',
         checkPhases: {
@@ -431,7 +431,7 @@ const MESSAGES = {
             RENEW_REFERENCE: 'Ask the administrator of the referenced domain (such as your DNS provider) whether it will be renewed. If it will not, remove the reference before it expires.'
         },
         targetOutcome: {
-            ANSWER: 'Exists', NXDOMAIN: 'Does not exist (NXDOMAIN)', NODATA: 'No A record', CNAME: 'CNAME', CNAME_LOOP: 'CNAME loop'
+            ANSWER: 'Exists', NXDOMAIN: 'Does not exist (NXDOMAIN)', NODATA: 'No A record (NOERROR)', CNAME: 'CNAME', CNAME_LOOP: 'CNAME loop'
         },
         targetOutcomeUnknown: 'Unknown',
         checkPhases: {

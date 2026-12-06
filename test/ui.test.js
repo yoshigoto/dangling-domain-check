@@ -26,6 +26,29 @@ function textContent(value) {
     return value?.children ? value.children.map(textContent).join(' ') : '';
 }
 
+test('CNAME 参照先の A レコードなしは両言語で NOERROR を表示する', () => {
+    const messagesSource = html.match(/const MESSAGES = ([\s\S]*?);\nconst t =/)?.[1];
+    const rendererSource = html.match(/^function renderReferences\(result\) \{([\s\S]*?)^\}/m)?.[1];
+    assert.ok(messagesSource && rendererSource);
+    const messages = new Function(`return (${messagesSource});`)();
+    const renderReferences = new Function('result', 't', 'el', `
+        function renderReferences(result) {${rendererSource}
+        }
+        return renderReferences(result);
+    `);
+    const references = [
+        { type: 'CNAME', owner: 'tollbit-test.aws-poc.fis.fujitv.co.jp', value: 'd3qe45ucr5585.cloudfront.net', targetOutcome: 'NODATA' },
+        { type: 'CNAME', owner: 'missing.example.com', value: 'missing.example.net', targetOutcome: 'NXDOMAIN' }
+    ];
+
+    for (const language of ['ja', 'en']) {
+        const text = textContent(renderReferences({ references }, messages[language], el));
+        assert.ok(text.includes(messages[language].targetOutcome.NODATA));
+        assert.match(text, /\(NOERROR\)/);
+        assert.ok(text.includes(messages[language].targetOutcome.NXDOMAIN));
+    }
+});
+
 test('HTTP 検査結果は両言語で notes 配下の翻訳を使って描画する', () => {
     for (const isEnglish of [false, true]) {
         const t = {
