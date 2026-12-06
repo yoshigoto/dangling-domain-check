@@ -80,6 +80,22 @@ test('参照先がすべて正常なら ok を返し、NS と CNAME の参照を
     assert.equal(result.incomplete, false);
 });
 
+test('入力名と www の CNAME 連鎖で失敗した名前と理由を返し、不完全な結果にする', async () => {
+    for (const failedName of ['example.com', 'www.example.com']) {
+        const world = healthyWorld();
+        const query = world.dependencies.queryDirectlyUDP;
+        world.dependencies.queryDirectlyUDP = async (name, serverIp, cache, qType, options) => {
+            if (name === failedName && qType === 'A') return { error: 'TIMEOUT', name, serverIp, qType };
+            return query(name, serverIp, cache, qType, options);
+        };
+        const result = await checkDomain('example.com', { ...world.dependencies, now: () => NOW });
+
+        assert.deepEqual(result.cnameChecks.failed, [{ name: failedName, error: 'TIMEOUT' }]);
+        assert.equal(result.severity, 'ok');
+        assert.equal(result.incomplete, true);
+    }
+});
+
 test('NS のドメインがレジストリに存在しない場合は danger とする', async () => {
     // old-dns.net は net ゾーンに委任がなく NXDOMAIN になる。NS 名も解決できない。
     const { dependencies } = buildWorld({

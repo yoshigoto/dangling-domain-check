@@ -756,14 +756,18 @@ async function collectReferences(target, ctx) {
 
     const cnameStarts = [target];
     if (zone.apex === target) cnameStarts.push(`www.${target}`);
-    for (const start of cnameStarts) await followCnameChain(start, ctx, references);
+    const cnameChecks = { failed: [] };
+    for (const start of cnameStarts) {
+        const status = await followCnameChain(start, ctx, references);
+        if (!status.complete) cnameChecks.failed.push({ name: start, error: status.error });
+    }
 
     // 入力した名前のゾーンの権威サーバー。サブドメインを調べるとき、ルートからたどり直さずに問い合わせるために使う。
     const zoneStart = zone.apex && apexReferral?.zone === zone.apex
         ? { zone: zone.apex, candidates: apexReferral.candidates }
         : null;
     const mail = await collectMailReferences(target, targetRegistrable, ctx, references, zoneStart);
-    return { zone, references, targetRegistrable, zoneStart, mail };
+    return { zone, references, targetRegistrable, zoneStart, mail, cnameChecks };
 }
 
 function txtRecordText(data) {
@@ -1365,7 +1369,7 @@ async function checkDomain(target, dependencies = {}) {
     const lookup = dependencies.lookupRdap || lookupRdap;
     const now = dependencies.now ? dependencies.now() : Date.now();
 
-    const { zone, references, targetRegistrable, zoneStart, mail } = await collectReferences(target, ctx);
+    const { zone, references, targetRegistrable, zoneStart, mail, cnameChecks } = await collectReferences(target, ctx);
     const subdomains = enumerate ? await enumerateSubdomains(target, zoneStart, ctx, references, dependencies) : null;
     const { delegations, skipped: skippedDelegations } = await checkDelegations(ctx, zone.apex, targetRegistrable, references);
     references.forEach(reference => {
@@ -1414,6 +1418,7 @@ async function checkDomain(target, dependencies = {}) {
         targetRegistrable,
         zone,
         mail,
+        cnameChecks,
         delegations,
         skippedDelegations,
         references,
@@ -1424,7 +1429,7 @@ async function checkDomain(target, dependencies = {}) {
         severity: overall,
         rdapEnabled,
         incomplete: signal?.aborted === true || ctx.queryBudget.exhausted === true || skippedDomains.length > 0
-            || mail.failed.length > 0 || mail.spfLookupLimitReached
+            || mail.failed.length > 0 || mail.spfLookupLimitReached || cnameChecks.failed.length > 0
             || skippedDelegations > 0 || zone.skippedNameservers > 0 || delegations.some(item => item.skippedNameservers > 0)
             || zone.nameserverChecks.some(server => server.status === 'UNKNOWN')
             || delegations.some(item => item.nameserverChecks.some(server => server.status === 'UNKNOWN'))
