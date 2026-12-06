@@ -1271,7 +1271,8 @@ async function checkHttpOwners(target, references, dependencies, signal) {
         const result = await probe(name, dependencies, signal, match?.fingerprint || null);
         // 削除されたリソースを示す本文が返った場合は、第三者が同じ名前のリソースを作成できる。
         if (match && result.fingerprint?.matched) {
-            Object.assign(match.reference, { severity: 'danger', reason: 'TAKEOVER_FINGERPRINT', service: match.fingerprint.service });
+            const reference = references.find(item => item.type === 'CNAME' && item.owner === name);
+            Object.assign(reference, { severity: 'danger', reason: 'TAKEOVER_FINGERPRINT', service: match.fingerprint.service });
         }
         return result;
     });
