@@ -680,6 +680,9 @@ async function checkDelegations(ctx, apex, targetRegistrable, references) {
         if (ctx.signal?.aborted || ctx.queryBudget.exhausted) return item;
         const { servers, skipped } = await checkZoneNameservers(delegation.zone, delegation.candidates, ctx);
         item.nameserverChecks = servers;
+        servers.filter(server => server.side === 'CHILD').forEach(server => references.push({
+            type: 'NS_SUBZONE', owner: delegation.zone, value: server.nsName
+        }));
         if (skipped > 0) item.skippedNameservers = skipped;
         return Object.assign(item, evaluateDelegation(item));
     });
