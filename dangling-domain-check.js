@@ -805,11 +805,29 @@ function parseDmarcRecord(text) {
 async function collectMailReferences(target, targetRegistrable, ctx, references, zoneStart) {
     const failed = [];
     const walk = async (name, qType) => {
-        if (ctx.signal?.aborted) return [];
-        const result = await walkFromRoot(name, qType, ctx,
-            zoneStart && isSubdomainOrEqual(name, zoneStart.zone) ? zoneStart : null);
-        if (result.outcome === 'ERROR') failed.push({ name, type: qType, error: result.error || 'ERROR' });
-        return result.outcome === 'ANSWER' ? result.records : [];
+        let current = name;
+        const visited = new Set([current]);
+        for (let depth = 0; depth <= MAX_CNAME_CHAIN; depth++) {
+            if (ctx.signal?.aborted) return [];
+            const result = await walkFromRoot(current, qType, ctx,
+                zoneStart && isSubdomainOrEqual(current, zoneStart.zone) ? zoneStart : null);
+            if (result.outcome === 'ERROR') {
+                failed.push({ name, type: qType, error: result.error || 'ERROR' });
+                return [];
+            }
+            if (result.outcome !== 'CNAME') return result.outcome === 'ANSWER' ? result.records : [];
+            if (visited.has(result.target)) {
+                failed.push({ name, type: qType, error: 'CNAME_LOOP' });
+                return [];
+            }
+            if (depth === MAX_CNAME_CHAIN) {
+                failed.push({ name, type: qType, error: 'MAX_CNAME_CHAIN' });
+                return [];
+            }
+            visited.add(result.target);
+            current = result.target;
+        }
+        return [];
     };
     const addReference = (type, owner, value) => {
         if (!references.some(reference => reference.type === type && reference.owner === owner && reference.value === value)) {
