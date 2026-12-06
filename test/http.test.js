@@ -195,8 +195,33 @@ test('HTTP 検査はテイクオーバーの判別時だけ GET で本文の先�
             https: { status: 'ERROR', error: 'CONNECTION_ERROR' },
             fingerprint: { service: 'Bitbucket', matched: true, scheme: 'http' }
         });
+
         assert.deepEqual(requests, ['GET', 'GET']);
     } finally {
         await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     }
+});
+
+test('本文が両方で一致した場合はエラー応答を優先し、未確認を不一致としない', async () => {
+    const fingerprint = findHttpFingerprint('team.bitbucket.io');
+    const base = { lookupHttpAddresses: async () => [{ address: '8.8.8.8', family: 4 }] };
+    const matched = await probeHttpHostname('allowed.example.com', {
+        ...base,
+        requestHttpStatus: async (_hostname, scheme) => ({
+            status: 'RESPONSE', statusCode: scheme === 'http' ? 404 : 200, body: 'Repository not found'
+        })
+    }, undefined, fingerprint);
+    assert.deepEqual(matched.fingerprint, { service: 'Bitbucket', matched: true, scheme: 'http' });
+    const unknown = await probeHttpHostname('allowed.example.com', {
+        ...base,
+        requestHttpStatus: async (_hostname, scheme) => scheme === 'http'
+            ? { status: 'RESPONSE', statusCode: 200, body: 'ok' }
+            : { status: 'ERROR', error: 'TIMEOUT' }
+    }, undefined, fingerprint);
+    assert.deepEqual(unknown.fingerprint, { service: 'Bitbucket', matched: null });
+    const notMatched = await probeHttpHostname('allowed.example.com', {
+        ...base,
+        requestHttpStatus: async () => ({ status: 'RESPONSE', statusCode: 200, body: 'ok' })
+    }, undefined, fingerprint);
+    assert.deepEqual(notMatched.fingerprint, { service: 'Bitbucket', matched: false });
 });

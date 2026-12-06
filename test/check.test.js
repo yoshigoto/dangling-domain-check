@@ -104,6 +104,75 @@ test('入力名と www の CNAME 連鎖で失敗した名前と理由を返し�
     }
 });
 
+test('最初の NS 探索に失敗した場合、ゾーンと www の未確認を示す', async () => {
+    const world = healthyWorld();
+    const query = world.dependencies.queryDirectlyUDP;
+    let failed = false;
+    world.dependencies.queryDirectlyUDP = async (name, serverIp, cache, qType, options) => {
+        if (!failed && name === 'example.com' && qType === 'NS') {
+            failed = true;
+            return { error: 'TIMEOUT', name, serverIp, qType };
+        }
+        return query(name, serverIp, cache, qType, options);
+    };
+    const result = await checkDomain('example.com', { ...world.dependencies, now: () => NOW });
+    assert.equal(result.zone.targetError, 'TIMEOUT');
+    assert.equal(result.zone.apex, null);
+    assert.deepEqual(result.cnameChecks.skipped, [{ name: 'www.example.com', reason: 'ZONE_UNKNOWN' }]);
+    assert.equal(result.incomplete, true);
+    assert.equal(world.queries.some(query => query.includes('|www.example.com|A')), false);
+});
+
+test('親ゾーンの委任後に NS 探索が失敗した場合も www を未確認とする', async () => {
+    const world = healthyWorld({
+        exampleRecords: [{ type: 'A', name: 'dev.example.com', data: '192.0.2.9' }]
+    });
+    const query = world.dependencies.queryDirectlyUDP;
+    let failed = false;
+    world.dependencies.queryDirectlyUDP = async (name, serverIp, cache, qType, options) => {
+        if (!failed && name === 'dev.example.com' && serverIp === '198.51.100.10' && qType === 'NS') {
+            failed = true;
+            return { error: 'TIMEOUT', name, serverIp, qType };
+        }
+        return query(name, serverIp, cache, qType, options);
+    };
+    const result = await checkDomain('dev.example.com', { ...world.dependencies, now: () => NOW });
+    assert.equal(result.zone.apex, 'example.com');
+    assert.equal(result.zone.targetError, 'TIMEOUT');
+    assert.deepEqual(result.cnameChecks.skipped, [{ name: 'www.dev.example.com', reason: 'ZONE_UNKNOWN' }]);
+    assert.equal(result.incomplete, true);
+    assert.equal(world.queries.some(query => query.includes('|www.dev.example.com|A')), false);
+});
+
+test('NS 探索が成功して入力名がゾーン頂点でなければ www は未確認にしない', async () => {
+    const world = healthyWorld({
+        exampleRecords: [{ type: 'A', name: 'dev.example.com', data: '192.0.2.9' }]
+    });
+    const result = await checkDomain('dev.example.com', { ...world.dependencies, now: () => NOW });
+    assert.equal(result.zone.apex, 'example.com');
+    assert.notEqual(result.zone.targetOutcome, 'ERROR');
+    assert.deepEqual(result.cnameChecks.skipped, []);
+});
+
+test('入力名への委任後に NS 探索が失敗しても www を検査する', async () => {
+    const world = healthyWorld();
+    const query = world.dependencies.queryDirectlyUDP;
+    let failed = false;
+    world.dependencies.queryDirectlyUDP = async (name, serverIp, cache, qType, options) => {
+        if (!failed && name === 'example.com' && serverIp === '198.51.100.10' && qType === 'NS') {
+            failed = true;
+            return { error: 'TIMEOUT', name, serverIp, qType };
+        }
+        return query(name, serverIp, cache, qType, options);
+    };
+    const result = await checkDomain('example.com', { ...world.dependencies, now: () => NOW });
+    assert.equal(result.zone.apex, 'example.com');
+    assert.equal(result.zone.targetError, 'TIMEOUT');
+    assert.deepEqual(result.cnameChecks.skipped, []);
+    assert.ok(world.queries.some(query => query.includes('|www.example.com|A')));
+    assert.equal(result.incomplete, true);
+});
+
 test('NS のドメインが DNS に存在せず登録状態が不明の場合は warning とする', async () => {
     // old-dns.net は net ゾーンに委任がなく NXDOMAIN になる。NS 名も解決できない。
     const { dependencies } = buildWorld({
@@ -196,6 +265,28 @@ test('同じドメイン内で参照先が NXDOMAIN の CNAME は caution とす
     assert.equal(cname.severity, 'caution');
     assert.equal(cname.reason, 'DANGLING_CNAME_INTERNAL');
     assert.equal(result.severity, 'caution');
+});
+
+test('既定と指定サブドメインの CNAME 循環は設定異常として警告する', async () => {
+    for (const [start, other, requestedSubdomains] of [
+        ['www.example.com', 'alias.example.com', []],
+        ['shop.example.com', 'shop.example.com', ['shop.example.com']]
+    ]) {
+        const world = healthyWorld({
+            wwwTarget: start === 'www.example.com' ? other : 'cdn.dns-host.net',
+            exampleRecords: start === other
+                ? [{ type: 'CNAME', name: start, data: start }]
+                : [{ type: 'CNAME', name: other, data: start }]
+        });
+        const result = await checkDomain('example.com', { ...world.dependencies, requestedSubdomains, now: () => NOW });
+        const loop = result.references.find(reference => reference.reason === 'CNAME_LOOP');
+        assert.equal(loop?.targetOutcome, 'CNAME_LOOP');
+        assert.equal(loop.severity, 'warning');
+        assert.equal(result.severity, 'warning');
+        assert.equal(result.incomplete, false);
+        assert.deepEqual(result.cnameChecks.failed, []);
+        if (result.subdomains) assert.deepEqual(result.subdomains.failed, []);
+    }
 });
 
 test('CNAME の連鎖では、参照先が内部かどうかを入力したドメイン名と比べて判定する', async () => {
@@ -863,7 +954,7 @@ test('HTTP 検査は許可された入力ドメイン内の CNAME 参照元だ�
     assert.equal(result.incomplete, false);
 });
 
-test('HTTP 検査で、削除されたリソースを示す本文が返った CNAME はテイクオーバー可能として危険とする', async () => {
+test('HTTP 検査でエラー応答の本文が既知の定型句に一致した CNAME は要確認の警告とする', async () => {
     const world = healthyWorld({
         exampleRecords: [
             { type: 'CNAME', name: 'files.example.com', data: 'files.example.com.s3.amazonaws.com' },
@@ -898,11 +989,51 @@ test('HTTP 検査で、削除されたリソースを示す本文が返った CN
     assert.deepEqual(files.fingerprint, { service: 'AWS S3', matched: true, scheme: 'http' });
     assert.equal(files.http.body, undefined);
     const reference = result.references.find(item => item.type === 'CNAME' && item.owner === 'files.example.com');
-    assert.equal(reference.severity, 'danger');
+    assert.equal(reference.severity, 'warning');
     assert.equal(reference.reason, 'TAKEOVER_FINGERPRINT');
     assert.equal(reference.service, 'AWS S3');
-    assert.equal(result.severity, 'danger');
+    assert.equal(result.severity, 'warning');
     assert.equal(result.httpChecks.results.find(item => item.name === 'blog.example.com').fingerprint, undefined);
+});
+
+test('HTTP 200 の本文の定型句一致は不存在と断定せず、より強い DNS 判定を上書きしない', async () => {
+    for (const dangling of [false, true]) {
+        const target = 'files.s3.amazonaws.com';
+        const world = healthyWorld({
+            wwwTarget: target,
+            comDelegations: { 'amazonaws.com': [{ ns: 'ns.amazonaws.com', ip: '203.0.113.70' }] },
+            extraZones: [{
+                name: 'amazonaws.com', ip: '203.0.113.70',
+                records: [
+                    { type: 'NS', name: 'amazonaws.com', data: 'ns.amazonaws.com' },
+                    ...(!dangling ? [{ type: 'A', name: target, data: '192.0.2.10' }] : [])
+                ]
+            }]
+        });
+        const result = await checkDomain('example.com', {
+            ...world.dependencies, httpCheck: true, httpCheckEnabled: true, httpCheckAllowedDomains: ['example.com'],
+            lookupHttpAddresses: async () => [{ address: '8.8.8.8', family: 4 }],
+            requestHttpStatus: async () => ({ status: 'RESPONSE', statusCode: 200, body: 'Documentation: The specified bucket does not exist' }),
+            now: () => NOW
+        });
+        const reference = result.references.find(item => item.owner === 'www.example.com' && item.type === 'CNAME');
+        assert.equal(result.httpChecks.results[0].fingerprint.matched, true);
+        assert.equal(reference.severity, dangling ? 'warning' : 'caution');
+        assert.equal(reference.reason, dangling ? 'DANGLING_CNAME' : 'TAKEOVER_FINGERPRINT');
+        assert.notEqual(result.severity, 'danger');
+    }
+});
+
+test('HTTP の応答があっても本文を取得できなければ検査結果は不完全', async () => {
+    const world = healthyWorld({ wwwTarget: 'files.s3.amazonaws.com' });
+    const result = await checkDomain('example.com', {
+        ...world.dependencies, httpCheck: true, httpCheckEnabled: true, httpCheckAllowedDomains: ['example.com'],
+        lookupHttpAddresses: async () => [{ address: '8.8.8.8', family: 4 }],
+        requestHttpStatus: async () => ({ status: 'RESPONSE', statusCode: 101 }),
+        now: () => NOW
+    });
+    assert.equal(result.httpChecks.results[0].fingerprint.matched, null);
+    assert.equal(result.incomplete, true);
 });
 
 test('HTTP 検査は一度に確認する CNAME 参照元を10件までに制限する', async () => {

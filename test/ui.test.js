@@ -37,6 +37,7 @@ test('HTTP 検査結果は両言語で notes 配下の翻訳を使って描画�
                 noHttpCandidates: isEnglish ? 'No candidates' : '対象なし',
                 fingerprintMatched: isEnglish ? 'resource missing' : 'リソースなし',
                 fingerprintNotMatched: isEnglish ? 'no match' : '該当なし',
+                fingerprintUnknown: isEnglish ? 'unknown' : '未確認',
                 httpStatus: {
                     NON_PUBLIC_ADDRESS: isEnglish ? 'Blocked address' : '非公開アドレスをブロック',
                     TIMEOUT: isEnglish ? 'Timed out' : 'タイムアウト'
@@ -66,7 +67,18 @@ test('HTTP 検査結果は両言語で notes 配下の翻訳を使って描画�
         assert.ok(successText.includes('www.example.com'));
         assert.ok(successText.includes('301'));
         assert.ok(successText.includes('200'));
-        assert.ok(successText.includes(`AWS S3: ${t.notes.fingerprintMatched}`));
+        assert.ok(successText.includes(`AWS S3: ${t.notes.fingerprintMatched} (HTTP)`));
+
+        const unchecked = renderHttpChecks({
+            candidates: 1, checked: 0, skipped: 0,
+            results: [{
+                name: 'files.example.com',
+                http: { status: 'RESPONSE', statusCode: 200 },
+                https: { status: 'ERROR', error: 'TIMEOUT' },
+                fingerprint: { service: 'AWS S3', matched: null }
+            }]
+        }, t, isEnglish, el);
+        assert.ok(textContent(unchecked).includes(`AWS S3: ${t.notes.fingerprintUnknown}`));
 
         const blocked = renderHttpChecks({
             candidates: 1,
@@ -83,6 +95,26 @@ test('HTTP 検査結果は両言語で notes 配下の翻訳を使って描画�
 
         const empty = renderHttpChecks({ candidates: 0, checked: 0, skipped: 0, results: [] }, t, isEnglish, el);
         assert.ok(textContent(empty).includes(t.notes.noHttpCandidates));
+    }
+});
+
+test('本文の定型句一致は両言語で確認を促し、即時削除や不存在を断定しない', () => {
+    const messagesSource = html.match(/const MESSAGES = ([\s\S]*?);\nconst t =/)?.[1];
+    const source = ['renderDetails', 'renderDanglingCnames']
+        .map(name => html.match(new RegExp(`^function ${name}\\([\\s\\S]*?^\\}`, 'm'))?.[0]);
+    assert.ok(messagesSource && source.every(Boolean));
+    const messages = new Function(`return (${messagesSource});`)();
+    const render = new Function('result', 't', 'el', 'badge', `${source.join('\n')}\nreturn renderDanglingCnames(result);`);
+    for (const language of ['ja', 'en']) {
+        const t = messages[language];
+        const text = textContent(render({ references: [{
+            type: 'CNAME', owner: 'a.example.com', value: 'files.s3.amazonaws.com',
+            severity: 'warning', reason: 'TAKEOVER_FINGERPRINT', service: 'AWS S3'
+        }] }, t, el, severity => severity));
+        assert.ok(text.includes(t.cnameReasons.TAKEOVER_FINGERPRINT));
+        assert.ok(text.includes(t.cnameAdvice.TAKEOVER_FINGERPRINT));
+        assert.match(text, language === 'ja' ? /サービス台帳/ : /service inventory/);
+        assert.doesNotMatch(text, language === 'ja' ? /すぐに CNAME レコードを削除/ : /Delete the CNAME record immediately/);
     }
 });
 
@@ -108,6 +140,23 @@ test('既知サービスの NXDOMAIN は両言語で要確認の参照として�
         assert.match(text, language === 'ja' ? /要確認の参照/ : /requires review/);
         assert.match(text, language === 'ja' ? /サービス台帳/ : /service inventory/);
         assert.doesNotMatch(text, language === 'ja' ? /すぐに CNAME レコードを削除/ : /Delete the CNAME record immediately/);
+    }
+});
+
+test('CNAME 循環を両言語で設定異常として表示する', () => {
+    const messagesSource = html.match(/const MESSAGES = ([\s\S]*?);\nconst t =/)?.[1];
+    const source = ['renderDetails', 'renderDanglingCnames']
+        .map(name => html.match(new RegExp(`^function ${name}\\([\\s\\S]*?^\\}`, 'm'))?.[0]);
+    assert.ok(messagesSource && source.every(Boolean));
+    const messages = new Function(`return (${messagesSource});`)();
+    const render = new Function('result', 't', 'el', 'badge', `${source.join('\n')}\nreturn renderDanglingCnames(result);`);
+    for (const language of ['ja', 'en']) {
+        const t = messages[language];
+        const text = textContent(render({ references: [{
+            type: 'CNAME', owner: 'a.example.com', value: 'b.example.com', severity: 'warning', reason: 'CNAME_LOOP'
+        }] }, t, el, severity => severity));
+        assert.ok(text.includes(t.cnameReasons.CNAME_LOOP));
+        assert.ok(text.includes(t.cnameAdvice.CNAME_LOOP));
     }
 });
 
@@ -210,12 +259,15 @@ test('既定の CNAME 確認失敗は両言語の概要に名前と理由を表�
             target: 'example.com',
             incomplete: true,
             registrationIncomplete: true,
-            cnameChecks: { failed: [{ name: 'www.example.com', error: 'TIMEOUT' }] }
+            zone: { targetOutcome: 'ERROR', targetError: 'TIMEOUT' },
+            cnameChecks: { failed: [{ name: 'www.example.com', error: 'TIMEOUT' }], skipped: [{ name: 'www.example.com', reason: 'ZONE_UNKNOWN' }] }
         }, t, element, severity => severity));
         assert.ok(text.includes(t.notes.incomplete));
         assert.ok(text.includes(t.notes.registrationIncomplete));
         assert.ok(text.includes('www.example.com'));
         assert.ok(text.includes('TIMEOUT'));
+        assert.ok(text.includes(t.notes.zoneLookupFailed('TIMEOUT')));
+        assert.ok(text.includes(t.notes.cnameChecksSkipped(['www.example.com'])));
     }
 });
 

@@ -54,6 +54,7 @@ NXDOMAIN は、登録されていても停止 (hold) などで DNS から除か�
 | `ZONE_NS_UNREACHABLE` | 注意 | 一部のネームサーバーが無応答、またはアドレスを解決できない (一時的な通信障害の可能性もあるため) |
 
 ネームサーバーごとの結果は `zone.nameserverChecks` に含まれます (`status`: `OK`・`LAME`・`UNREACHABLE`・`NO_ADDRESS`・`UNKNOWN`)。
+入力名のゾーンを調べる DNS 問い合わせが失敗した場合は結果を不完全とし、`zone.targetError` に理由を示します。親ゾーンまでしか委任をたどれないなど、入力名がゾーン頂点か確認できない場合、既定では `www.` 付きの名前を検査せず、`cnameChecks.skipped` に記録します。
 親側の各 NS 名は、確認数の上限や中断などで調べられなかった場合も `UNKNOWN` として記録します。各 NS 名につき最大 2 アドレスを確認し、1 アドレスでも正常に応答すれば `OK` とします。上限までのアドレスがすべて失敗し、未確認のアドレスが残る場合は `UNKNOWN` です。`UNKNOWN` がある場合、結果は不完全になります。すべてのアドレスの健全性を保証するものではありません。
 
 ### サブゾーンの委任
@@ -74,13 +75,15 @@ NXDOMAIN は、登録されていても停止 (hold) などで DNS から除か�
 
 対象のサービスは [can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) の情報を参考にしています。名前の一致と NXDOMAIN だけでは、誤記や未作成、リソースの削除、サービス側の名前の再利用防止を区別できません。要確認の参照として、管理者のサービス台帳と照合し、参照先やリソースの状態、名前の再利用可否を確認してください。
 
-DNS だけでは、存在しない名前にもワイルドカードで応答するサービス (Amazon S3、Bitbucket、GitHub Pages、Heroku など) のリソースの放置は検出できません。このうち、リソースが存在しないときに特有の本文を返すサービスは、次の HTTP 検査で判定できます。また、既定で調べる CNAME レコードは入力したドメイン名と `www.` 付きのドメイン名だけです。他のサブドメインは、次の「サブドメインを調べる」を使うか、そのドメイン名を入力して調べてください。
+CNAME の連鎖が循環して名前解決できない場合も、設定異常として「警告」(理由 `CNAME_LOOP`) とします。循環自体はテイクオーバーの証拠ではありません。
 
-管理者が HTTP 検査を有効にした場合は、既に見つかった CNAME の参照元ホスト名に HTTP/HTTPS の `HEAD /` を送り、応答コードを表示できます。CNAME の連鎖の参照先が、次のサービスの名前である場合は、代わりに `GET /` を送って本文の先頭 64 KiB を読み、リソースが存在しないことを示す本文 (例: S3 の `The specified bucket does not exist`) が返れば、その CNAME レコードを「危険」(理由 `TAKEOVER_FINGERPRINT`) とします。本文は API の応答に含めません。
+DNS だけでは、存在しない名前にもワイルドカードで応答するサービス (Amazon S3、Bitbucket、GitHub Pages、Heroku など) のリソースの放置は検出できません。このうち一部のサービスは、次の HTTP 検査で要確認の候補を見つけられます。また、既定で調べる CNAME レコードは入力したドメイン名と `www.` 付きのドメイン名だけです。他のサブドメインは、次の「サブドメインを調べる」を使うか、そのドメイン名を入力して調べてください。
+
+管理者が HTTP 検査を有効にした場合は、既に見つかった CNAME の参照元ホスト名に HTTP/HTTPS の `HEAD /` を送り、応答コードを表示できます。CNAME の連鎖の参照先が、次のサービスの名前である場合は、代わりに `GET /` を送って本文の先頭 64 KiB を読み、既知の定型句 (例: S3 の `The specified bucket does not exist`) との一致を調べます。一致した場合、4xx・5xx 応答なら「警告」、それ以外の応答なら「注意」(理由 `TAKEOVER_FINGERPRINT`) とします。既により重い判定があれば変更しません。通常のページに同じ文言が含まれる場合もあり、一致はリソースの不存在や第三者による名前の取得可否を証明しません。応答コードとサービス台帳を照合し、不要な参照だけを確認のうえ削除してください。本文は API の応答に含めません。
 
 AWS S3 (`s3.amazonaws.com` と `s3-website-*` などのリージョン別の名前)、Agile CRM、Airee.ru、Anima、Bitbucket、Gemfury、Ghost、HatenaBlog、Help Juice、Help Scout、JetBrains YouTrack、Ngrok、Readme.io、Strikingly、Surge.sh、SurveySparrow、Uberflip、Uptimerobot、WordPress.com、Worksites
 
-対象のサービスと本文は、can-i-take-over-xyz の [fingerprints.json](https://github.com/EdOverflow/can-i-take-over-xyz/blob/5bd4e12837911c8475486f1da922c9b9c706e632/fingerprints.json) で "Vulnerable" とされ、CNAME の参照先と本文の両方で判別できるものです。応答コードだけでは重大度を変更しません。応答コードだけで判別するサービスや、参照先の名前が決まっていないサービス (Pantheon、Read the Docs など) は対象外です。サービス側の仕様変更で本文が変わると検出できなくなるため、一致しないことは安全を意味しません。
+対象のサービスと本文は、can-i-take-over-xyz の [fingerprints.json](https://github.com/EdOverflow/can-i-take-over-xyz/blob/5bd4e12837911c8475486f1da922c9b9c706e632/fingerprints.json) の "Vulnerable" の情報を参考にしています。応答コードだけでは重大度を変更しません。応答コードだけで判別するサービスや、参照先の名前が決まっていないサービス (Pantheon、Read the Docs など) は対象外です。サービス側の仕様変更で本文が変わると検出できなくなるため、一致しないことは安全を意味しません。
 
 許可ドメイン内の名前だけが対象で、DNS 解決結果に非公開アドレスが含まれる場合は接続をブロックします。リダイレクトは追わず、HTTPS では証明書を検証します。
 
@@ -122,7 +125,7 @@ HTTP/HTTPS の応答状態を確認する場合は、`HTTP_CHECK_ENABLED=1` と�
 HTTP_CHECK_ENABLED=1 HTTP_CHECK_ALLOWED_DOMAINS=example.com npm start
 ```
 
-API では `http: true` を指定した場合だけ検査します。HTTP と HTTPS の応答コードを返し、本文で判別できるサービスでリソースが存在しない場合は、その CNAME レコードと全体の判定を「危険」にします。外部公開する場合は、許可リストに管理対象ドメインだけを設定し、必要に応じて認証もリバースプロキシ側で設定してください。
+API では `http: true` を指定した場合だけ検査します。HTTP と HTTPS の応答コードと、対象サービスの本文の定型句への一致を返します。外部公開する場合は、許可リストに管理対象ドメインだけを設定し、必要に応じて認証もリバースプロキシ側で設定してください。
 
 ブラウザーで `http://127.0.0.1:3004/` (英語版は `/en/`) にアクセスします。URL の `domain` パラメーターで調査対象を指定することもできます。
 
@@ -175,7 +178,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
   -d '{"domain":"example.com","ct":true,"subdomains":["shop.example.com"],"http":true}' http://127.0.0.1:3004/api/check
 ```
 
-応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`。ネームサーバーごとの確認結果 `nameserverChecks` を含みます)、入力した名前と既定の `www` の CNAME 連鎖の確認結果 (`cnameChecks`。失敗した名前と理由 `failed` を含みます)、サブゾーンの委任の確認結果 (`delegations`)、MX / TXT レコードの取得に失敗した名前と SPF の上限に達したかどうか (`mail`)、集めた参照 (`references`。要確認の CNAME には `severity`、`reason`、該当する場合は `service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数、DNS 問い合わせに失敗した名前 (`failed`)、CT ログの取得状況 (`subdomains`) も含まれます。`http: true` の場合は、CNAME 参照元の HTTP/HTTPS 状態 (`httpChecks`。本文で判別した場合は `fingerprint` に `service`、`matched`、`scheme` が付きます) も含まれます。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`SUBDOMAIN_CHECK_DISABLED`、`HTTP_CHECK_DISABLED`、`HTTP_CHECK_NOT_ALLOWED`、`RATE_LIMITED`、`BUSY` など) で返します。
+応答には、全体の判定 (`severity`)、ゾーンの情報 (`zone`。ネームサーバーごとの確認結果 `nameserverChecks` を含みます)、入力した名前と既定の `www` の CNAME 連鎖の確認結果 (`cnameChecks`。失敗した名前と理由 `failed`、未検査の候補 `skipped` を含みます)、サブゾーンの委任の確認結果 (`delegations`)、MX / TXT レコードの取得に失敗した名前と SPF の上限に達したかどうか (`mail`)、集めた参照 (`references`。要確認の CNAME には `severity`、`reason`、該当する場合は `service` が付きます)、登録単位のドメイン名ごとの結果 (`domains`) が含まれます。サブドメインを調べた場合は、調べた名前の数、DNS 問い合わせに失敗した名前 (`failed`)、CT ログの取得状況 (`subdomains`) も含まれます。`http: true` の場合は、CNAME 参照元の HTTP/HTTPS 状態 (`httpChecks`) も含まれます。対象サービスの `fingerprint.matched` は本文の一致で `true`、両方の本文を確認して不一致なら `false`、一致がなく片方以上の本文が未確認なら `null` です。一致時の `scheme` は、4xx・5xx 応答を優先します。エラーは `error` にコード (`INVALID_DOMAIN`、`INVALID_SUBDOMAINS`、`SUBDOMAIN_CHECK_DISABLED`、`HTTP_CHECK_DISABLED`、`HTTP_CHECK_NOT_ALLOWED`、`RATE_LIMITED`、`BUSY` など) で返します。
 
 ## 制限
 
