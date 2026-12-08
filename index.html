@@ -864,7 +864,10 @@ async function startCheck() {
         });
         const result = await response.json().catch(() => ({ success: false, error: 'INTERNAL_ERROR' }));
         if (!response.ok || !result.success) {
-            renderError(result.error);
+            const statusError = response.status === 429 ? 'RATE_LIMITED' : response.status === 503 ? 'BUSY' : 'INTERNAL_ERROR';
+            const code = Object.hasOwn(t.errors, result.error) && result.error !== 'INTERNAL_ERROR'
+                ? result.error : statusError;
+            renderError(code);
             return;
         }
         resultContainer.replaceChildren(
