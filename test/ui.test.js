@@ -1,10 +1,62 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
 
 const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 const rendererSource = html.match(/^function renderHttpChecks\(info\) \{([\s\S]*?)^\}/m)?.[1];
 assert.ok(rendererSource);
+
+async function checkResponse(language, response) {
+    class Element {
+        constructor() { this.children = []; this.value = ''; }
+        addEventListener() {}
+        setAttribute() {}
+        append(...children) { this.children.push(...children); }
+        replaceChildren(...children) { this.children = children; }
+    }
+    const elements = new Map();
+    const getElementById = id => {
+        if (!elements.has(id)) elements.set(id, new Element());
+        return elements.get(id);
+    };
+    const location = new URL(`https://example.test/dangling-domain-check/${language === 'en' ? 'en/' : ''}`);
+    const context = {
+        URL, URLSearchParams, Node: Element,
+        document: { documentElement: { lang: language, dataset: {} }, getElementById, createElement: () => new Element() },
+        window: { location, history: { replaceState() {} } },
+        localStorage: { getItem: () => null, setItem() {} },
+        fetch: async () => response
+    };
+    vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
+    getElementById('domain').value = 'example.com';
+    await vm.runInNewContext('startCheck()', context);
+    assert.equal(getElementById('start-btn').disabled, false);
+    return getElementById('result-container').children[0].children[0];
+}
+
+for (const [status, japanese, english] of [
+    [429, /リクエストが多すぎます/, /Too many requests/],
+    [503, /サーバーが混み合っています/, /server is busy/]
+]) {
+    for (const [language, expected] of [['ja', japanese], ['en', english]]) {
+        test(`${language}: HTTP ${status}の非JSONや未知のJSONエラーは制限内容を表示する`, async () => {
+            for (const json of [
+                async () => { throw new SyntaxError('HTML'); },
+                async () => ({ success: false, error: 'proxy message' })
+            ]) {
+                assert.match(await checkResponse(language, { ok: false, status, json }), expected);
+            }
+        });
+    }
+}
+
+test('既知のJSONエラーはHTTPステータスより優先する', async () => {
+    const message = await checkResponse('ja', {
+        ok: false, status: 429, json: async () => ({ success: false, error: 'INVALID_DOMAIN' })
+    });
+    assert.match(message, /ドメイン/);
+});
 
 const renderHttpChecks = new Function('info', 't', 'isEnglish', 'el', `
     function renderHttpChecks(info) {${rendererSource}
